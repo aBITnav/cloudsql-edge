@@ -14,8 +14,11 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
+	"github.com/aBITnav/cloudsql-edge/internal/vector"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 )
 
@@ -35,6 +38,9 @@ type Server struct {
 	approvals  *approvals.Store
 	auditLog   *audit.Logger
 	metrics    *observability.Registry
+	embedder   vector.Embedder
+	metricsCat *metricslayer.Catalog
+	sandboxMgr *sandbox.Manager
 	custom     map[string]config.MCPToolSpec
 	vecCols    map[string]config.VectorCollectionConfig
 }
@@ -48,6 +54,9 @@ func NewServer(
 	approvalStore *approvals.Store,
 	auditLog *audit.Logger,
 	metrics *observability.Registry,
+	embedder vector.Embedder,
+	metricsCat *metricslayer.Catalog,
+	sandboxMgr *sandbox.Manager,
 ) *Server {
 	mcpCfg := cfg.MCP
 	if mcpCfg.ServerName == "" {
@@ -78,6 +87,9 @@ func NewServer(
 		approvals:  approvalStore,
 		auditLog:   auditLog,
 		metrics:    metrics,
+		embedder:   embedder,
+		metricsCat: metricsCat,
+		sandboxMgr: sandboxMgr,
 		custom:     custom,
 		vecCols:    vecCols,
 	}
@@ -466,21 +478,68 @@ func (s *Server) listTools() []toolDefinition {
 		}
 		tools = append(tools, toolDefinition{
 			Name:        "cloudsql_semantic_search",
-			Description: "RLS-enforced hybrid pgvector similarity + optional full-text search across configured Cloud SQL vector collections.",
+			Description: "RLS-enforced hybrid pgvector similarity + optional full-text search across configured Cloud SQL vector collections (supports precomputed embedding OR server-side query_text).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"collection":   map[string]any{"type": "string", "enum": names, "description": "Configured vector collection name"},
-					"embedding":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "Query embedding vector"},
+					"query_text":   map[string]any{"type": "string", "description": "Raw search text embedded server-side when vector.embedder is enabled"},
+					"embedding":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "Optional precomputed query embedding vector"},
 					"hybrid_query": map[string]any{"type": "string", "description": "Optional keyword text for Reciprocal Rank Fusion"},
 					"filter":       map[string]any{"type": "object", "description": "Optional allowlisted metadata equality filters"},
 					"top_k":        map[string]any{"type": "integer", "description": "Number of top matches to return"},
 				},
-				"required":             []string{"collection", "embedding"},
+				"required":             []string{"collection"},
 				"additionalProperties": false,
 			},
 			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
 		})
+	}
+	if s.metricsCat != nil && len(s.metricsCat.List()) > 0 {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_query_metric",
+			Description: "Query a verified business KPI from the Semantic Layer (metrics_layer) with consistent, pre-approved SQL and tenant RLS.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"metric": map[string]any{"type": "string", "description": "Verified metric name"},
+					"params": map[string]any{"type": "object", "description": "Named metric parameters"},
+				},
+				"required":             []string{"metric"},
+				"additionalProperties": false,
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
+		})
+	}
+	if s.sandboxMgr != nil {
+		tools = append(tools,
+			toolDefinition{
+				Name:        "cloudsql_create_sandbox",
+				Description: "Provision an ephemeral, TTL-expiring Cloud SQL PITR clone sandbox for safe migration or backfill testing.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"point_in_time": map[string]any{"type": "string", "description": "Optional RFC3339 PITR timestamp"},
+						"ttl_seconds":   map[string]any{"type": "integer", "description": "Sandbox auto-delete TTL in seconds"},
+					},
+					"additionalProperties": false,
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_delete_sandbox",
+				Description: "Destroy an ephemeral Cloud SQL PITR sandbox clone immediately.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"sandbox_id": map[string]any{"type": "string", "description": "Sandbox ID returned by cloudsql_create_sandbox"},
+					},
+					"required":             []string{"sandbox_id"},
+					"additionalProperties": false,
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
+			},
+		)
 	}
 
 	// Append operator-configured declarative tools (hiding claim-injected authenticated params from LLM schema!).
@@ -740,9 +799,27 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		if !ok {
 			return errToolResult("UNKNOWN_COLLECTION", fmt.Sprintf("vector collection %q not found", colName), "Check tools/list for valid collection names.")
 		}
-		emb, err := floatSliceArg(p.Arguments["embedding"])
-		if err != nil {
-			return errToolResult("INVALID_EMBEDDING", err.Error(), "Pass a non-empty numeric array for 'embedding'.")
+		var emb []float64
+		if rawEmb, hasEmb := p.Arguments["embedding"]; hasEmb && rawEmb != nil {
+			var err error
+			emb, err = floatSliceArg(rawEmb)
+			if err != nil {
+				return errToolResult("INVALID_EMBEDDING", err.Error(), "Pass a non-empty numeric array for 'embedding' or provide 'query_text'.")
+			}
+		} else if qt, _ := p.Arguments["query_text"].(string); strings.TrimSpace(qt) != "" {
+			if s.embedder == nil {
+				return errToolResult("EMBEDDER_NOT_CONFIGURED", "query_text requires vector.embedder configured on the gateway", "Configure vector.embedder or pass 'embedding'.")
+			}
+			var err error
+			emb, err = s.embedder.Embed(qCtx, qt, colCfg.Dimensions)
+			if err != nil {
+				return errToolResult("EMBEDDING_ERROR", err.Error(), "")
+			}
+			if _, ok := p.Arguments["hybrid_query"]; !ok {
+				p.Arguments["hybrid_query"] = qt
+			}
+		} else {
+			return errToolResult("INVALID_ARGS", "provide either 'query_text' or 'embedding'", "")
 		}
 		hybridQuery, _ := p.Arguments["hybrid_query"].(string)
 		filter, _ := p.Arguments["filter"].(map[string]any)
@@ -765,6 +842,41 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 			return errToolResult("VECTOR_SEARCH_ERROR", err.Error(), "Verify embedding dimensions and allowlisted filter columns.")
 		}
 		return okToolResult(map[string]any{"collection": colName, "matches": matches}, s.guardrails.PII.FenceMCPOutput)
+
+	case "cloudsql_query_metric":
+		if s.metricsCat == nil {
+			return errToolResult("METRICS_DISABLED", "semantic metrics layer is not configured", "")
+		}
+		metricName, _ := p.Arguments["metric"].(string)
+		metricParams, _ := p.Arguments["params"].(map[string]any)
+		res, err := s.metricsCat.Execute(qCtx, s.engine, principal, metricName, metricParams, sessionVars, s.cfg.DefaultMaxRows)
+		if err != nil {
+			return errToolResult("METRIC_ERROR", err.Error(), "Check GET /v1/metrics-catalog for verified KPI names and parameters.")
+		}
+		return s.formatQueryToolResult(res)
+
+	case "cloudsql_create_sandbox":
+		if s.sandboxMgr == nil {
+			return errToolResult("SANDBOX_DISABLED", "ephemeral sandboxes are disabled", "")
+		}
+		pitr, _ := p.Arguments["point_in_time"].(string)
+		ttl := time.Duration(intArg(p.Arguments["ttl_seconds"])) * time.Second
+		inst, err := s.sandboxMgr.Create(qCtx, principal.Subject, pitr, ttl)
+		if err != nil {
+			return errToolResult("SANDBOX_ERROR", err.Error(), "Verify sandbox.enabled=true and Cloud SQL Admin API permissions.")
+		}
+		return okToolResult(inst, false)
+
+	case "cloudsql_delete_sandbox":
+		if s.sandboxMgr == nil {
+			return errToolResult("SANDBOX_DISABLED", "ephemeral sandboxes are disabled", "")
+		}
+		id, _ := p.Arguments["sandbox_id"].(string)
+		inst, err := s.sandboxMgr.Delete(qCtx, id)
+		if err != nil {
+			return errToolResult("SANDBOX_ERROR", err.Error(), "")
+		}
+		return okToolResult(inst, false)
 	}
 
 	// Declarative custom tools (with Authenticated Parameters & optional 2-Phase Human Approval!)
@@ -818,7 +930,7 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		if n := s.redactor.RedactResult(preview, true); n > 0 {
 			s.metrics.ObservePIIRedacted(n)
 		}
-		prop, err := s.approvals.Propose(qCtx, principal.Subject, spec.Name, spec.SQL, bindParams, sessionVars, preview)
+		prop, err := s.approvals.ProposeWithRevert(qCtx, principal.Subject, spec.Name, spec.SQL, spec.PreImageSQL, spec.RevertSQL, bindParams, nil, sessionVars, preview)
 		if err != nil {
 			return errToolResult("APPROVAL_ERROR", err.Error(), "Verify approvals.enabled=true and pending approval capacity.")
 		}

@@ -28,6 +28,7 @@ var (
 	ErrApprovalNotFound     = errors.New("approval request not found or expired")
 	ErrApprovalResolved     = errors.New("approval request has already been resolved")
 	ErrInvalidApprovalToken = errors.New("invalid, expired, or tampered approval_token")
+	ErrRevertUnsupported    = errors.New("approval proposal has no revert_sql configured or is not in approved state")
 )
 
 const approvalTokenPrefix = "cse_apr_v1."
@@ -39,27 +40,36 @@ const (
 	StatusPending  Status = "pending"
 	StatusApproved Status = "approved"
 	StatusRejected Status = "rejected"
+	StatusReverted Status = "reverted"
 	StatusExpired  Status = "expired"
 )
 
-// Proposal binds a dry-run previewed SQL mutation to a deterministic digest awaiting human approval.
+// Proposal binds a dry-run previewed SQL mutation to a deterministic digest awaiting human approval,
+// with optional pre-image capture and compensating revert SQL for 1-click post-approval undo.
 type Proposal struct {
 	ID            string            `json:"approval_id"`
-	ApprovalToken string            `json:"approval_token,omitempty"` // Signed HMAC-SHA256 token for tamper-evident multi-replica approval
+	ApprovalToken string            `json:"approval_token,omitempty"`
 	Status        Status            `json:"status"`
 	ToolName      string            `json:"tool_name,omitempty"`
 	RequestedBy   string            `json:"requested_by"`
 	ResolvedBy    string            `json:"resolved_by,omitempty"`
+	RevertedBy    string            `json:"reverted_by,omitempty"`
 	RejectReason  string            `json:"reject_reason,omitempty"`
 	SQL           string            `json:"sql"`
+	PreImageSQL   string            `json:"pre_image_sql,omitempty"`
+	RevertSQL     string            `json:"revert_sql,omitempty"`
+	RevertParams  []any             `json:"revert_params,omitempty"`
 	Params        []any             `json:"params,omitempty"`
 	SessionVars   map[string]string `json:"session_vars,omitempty"`
 	Digest        string            `json:"digest"`
 	DryRunPreview *db.QueryResult   `json:"dry_run_preview,omitempty"`
+	PreImage      *db.QueryResult   `json:"pre_image,omitempty"`
 	ExecResult    *db.QueryResult   `json:"exec_result,omitempty"`
+	RevertResult  *db.QueryResult   `json:"revert_result,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	ExpiresAt     time.Time         `json:"expires_at"`
 	ResolvedAt    *time.Time        `json:"resolved_at,omitempty"`
+	RevertedAt    *time.Time        `json:"reverted_at,omitempty"`
 }
 
 type approvalTokenPayload struct {
@@ -76,7 +86,9 @@ type Backend interface {
 	Get(ctx context.Context, id string, now time.Time) (*Proposal, error)
 	List(ctx context.Context, status Status, now time.Time) ([]*Proposal, error)
 	ClaimForApprove(ctx context.Context, id, approver string, now time.Time) (*Proposal, error)
+	ClaimForRevert(ctx context.Context, id, reverter string, now time.Time) (*Proposal, error)
 	SaveOutcome(ctx context.Context, id string, status Status, rejectReason string, res *db.QueryResult) error
+	SaveRevertOutcome(ctx context.Context, id string, preImage, revertRes *db.QueryResult) error
 	Reject(ctx context.Context, id, rejector, reason string, now time.Time) (*Proposal, error)
 	PendingCount(ctx context.Context, now time.Time) int
 }
@@ -151,11 +163,11 @@ func (s *Store) BackendName() string {
 	return "memory"
 }
 
-// Propose registers a new pending mutation approval with its dry-run preview and signed HMAC token.
-func (s *Store) Propose(
+// ProposeWithRevert registers a pending mutation with optional pre-image capture & 1-click revert SQL.
+func (s *Store) ProposeWithRevert(
 	ctx context.Context,
-	requestedBy, toolName, sql string,
-	params []any,
+	requestedBy, toolName, sql, preImageSQL, revertSQL string,
+	params, revertParams []any,
 	sessionVars map[string]string,
 	preview *db.QueryResult,
 ) (*Proposal, error) {
@@ -178,6 +190,9 @@ func (s *Store) Propose(
 		ToolName:      toolName,
 		RequestedBy:   requestedBy,
 		SQL:           sql,
+		PreImageSQL:   preImageSQL,
+		RevertSQL:     revertSQL,
+		RevertParams:  append([]any(nil), revertParams...),
 		Params:        append([]any(nil), params...),
 		SessionVars:   maps.Clone(sessionVars),
 		Digest:        digest,
@@ -203,6 +218,17 @@ func (s *Store) Propose(
 		go s.notifyWebhook(snap)
 	}
 	return snap, nil
+}
+
+// Propose registers a new pending mutation approval with its dry-run preview and signed HMAC token.
+func (s *Store) Propose(
+	ctx context.Context,
+	requestedBy, toolName, sql string,
+	params []any,
+	sessionVars map[string]string,
+	preview *db.QueryResult,
+) (*Proposal, error) {
+	return s.ProposeWithRevert(ctx, requestedBy, toolName, sql, "", "", params, nil, sessionVars, preview)
 }
 
 // Get retrieves a proposal by ID.
@@ -296,6 +322,18 @@ func (s *Store) Approve(ctx context.Context, id, approver, approvalToken string,
 		return nil, ErrInvalidApprovalToken
 	}
 
+	// Capture optional pre-image snapshot before executing the approved mutation for 1-click undo.
+	var preImage *db.QueryResult
+	if strings.TrimSpace(claimed.PreImageSQL) != "" {
+		preImage, _ = engine.Query(ctx, claimed.PreImageSQL, claimed.Params, db.QueryOptions{
+			MaxRows:     maxRows,
+			RowFormat:   db.RowFormatObject,
+			Target:      db.TargetPrimary,
+			ReadOnlyTx:  true,
+			SessionVars: claimed.SessionVars,
+		})
+	}
+
 	res, err := engine.Query(ctx, claimed.SQL, claimed.Params, db.QueryOptions{
 		MaxRows:     maxRows,
 		RowFormat:   db.RowFormatObject,
@@ -308,7 +346,47 @@ func (s *Store) Approve(ctx context.Context, id, approver, approvalToken string,
 	}
 
 	_ = s.backend.SaveOutcome(ctx, id, StatusApproved, "", res)
+	if preImage != nil {
+		_ = s.backend.SaveRevertOutcome(ctx, id, preImage, nil)
+		claimed.PreImage = preImage
+	}
 	claimed.ExecResult = res
+	return claimed, nil
+}
+
+// Revert executes the compensating revert_sql for an already-approved mutation (1-click post-approval undo).
+func (s *Store) Revert(ctx context.Context, id, reverter string, overrideRevertSQL string, overrideParams []any, engine db.Engine, maxRows int) (*Proposal, error) {
+	now := time.Now().UTC()
+	claimed, err := s.backend.ClaimForRevert(ctx, id, reverter, now)
+	if err != nil {
+		return nil, err
+	}
+
+	revertSQL := strings.TrimSpace(claimed.RevertSQL)
+	revertParams := claimed.RevertParams
+	if revertSQL == "" {
+		revertSQL = strings.TrimSpace(overrideRevertSQL)
+		revertParams = overrideParams
+	}
+	if revertSQL == "" {
+		return nil, ErrRevertUnsupported
+	}
+	if len(revertParams) == 0 && claimed.PreImage != nil && len(claimed.PreImage.Rows) > 0 {
+		// Automatically supply pre-image columns if explicit revert_params weren't provided.
+		revertParams = claimed.Params
+	}
+
+	res, err := engine.Query(ctx, revertSQL, revertParams, db.QueryOptions{
+		MaxRows:     maxRows,
+		RowFormat:   db.RowFormatObject,
+		Target:      db.TargetPrimary,
+		SessionVars: claimed.SessionVars,
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = s.backend.SaveRevertOutcome(ctx, id, claimed.PreImage, res)
+	claimed.RevertResult = res
 	return claimed, nil
 }
 
@@ -462,6 +540,23 @@ func (m *memoryBackend) ClaimForApprove(_ context.Context, id, approver string, 
 	return cloneProposal(p), nil
 }
 
+func (m *memoryBackend) ClaimForRevert(_ context.Context, id, reverter string, now time.Time) (*Proposal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.proposals[id]
+	if !ok {
+		return nil, ErrApprovalNotFound
+	}
+	if p.Status != StatusApproved {
+		return nil, ErrRevertUnsupported
+	}
+	p.Status = StatusReverted
+	p.RevertedBy = reverter
+	t := now
+	p.RevertedAt = &t
+	return cloneProposal(p), nil
+}
+
 func (m *memoryBackend) SaveOutcome(_ context.Context, id string, status Status, rejectReason string, res *db.QueryResult) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -471,6 +566,20 @@ func (m *memoryBackend) SaveOutcome(_ context.Context, id string, status Status,
 			p.RejectReason = rejectReason
 		}
 		p.ExecResult = res
+	}
+	return nil
+}
+
+func (m *memoryBackend) SaveRevertOutcome(_ context.Context, id string, preImage, revertRes *db.QueryResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p, ok := m.proposals[id]; ok {
+		if preImage != nil {
+			p.PreImage = preImage
+		}
+		if revertRes != nil {
+			p.RevertResult = revertRes
+		}
 	}
 	return nil
 }

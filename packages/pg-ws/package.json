@@ -1,0 +1,26 @@
+{
+  "name": "@cloudsql/pg-ws",
+  "version": "0.1.0",
+  "description": "Neon-style WebSocket wire-protocol Client & Pool shim over cloudsql-edge WSS (/v1/ws) and HTTP fallback for Cloudflare Workers, Vercel Edge, Deno, and Bun.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@cloudsql/edge": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "keywords": ["pg", "postgres", "websocket", "cloud-sql", "cloudflare-workers", "vercel-edge"]
+}

@@ -18,6 +18,14 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
                 return 200, json.dumps({"rows": [{"id": 1}], "dry_run": body.get("dry_run", False), "rolled_back": body.get("dry_run", False)}).encode()
             if req.full_url.endswith("/v1/vector/search"):
                 return 200, json.dumps({"collection": "docs", "matches": [{"id": 1, "content": "Acme policy", "score": 0.99}]}).encode()
+            if req.full_url.endswith("/v1/metrics-catalog/active_users/query"):
+                return 200, json.dumps({"metric": "active_users", "result": {"row_count": 2}}).encode()
+            if req.full_url.endswith("/v1/sandboxes"):
+                return 201, json.dumps({"sandbox_id": "sbx_123", "status": "ready"}).encode()
+            if req.full_url.endswith("/v1/approvals/apr_1/revert"):
+                return 200, json.dumps({"approval_id": "apr_1", "status": "reverted"}).encode()
+            if req.full_url.endswith("/v1/events/publish"):
+                return 200, json.dumps({"delivered": 1, "event": {"channel": "orders"}}).encode()
             if req.full_url.endswith("/mcp"):
                 if body["method"] == "tools/list":
                     return 200, json.dumps({
@@ -43,8 +51,20 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
         self.assertTrue(dr["dry_run"])
         self.assertTrue(dr["rolled_back"])
 
-        vec = client.vector_search("docs", [0.9, 0.1, 0.0], hybrid_query="policy")
+        vec = client.vector_search("docs", query_text="refund policy")
         self.assertEqual(vec["matches"][0]["score"], 0.99)
+
+        metric = client.query_metric("active_users")
+        self.assertEqual(metric["result"]["row_count"], 2)
+
+        sbx = client.create_sandbox(ttl_seconds=600)
+        self.assertEqual(sbx["sandbox_id"], "sbx_123")
+
+        rev = client.revert_proposal("apr_1")
+        self.assertEqual(rev["status"], "reverted")
+
+        pub = client.publish_event("orders", {"id": 101})
+        self.assertEqual(pub["delivered"], 1)
 
         adk_tools = load_agent_tools(client)
         self.assertEqual(len(adk_tools), 1)

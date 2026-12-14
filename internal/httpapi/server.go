@@ -23,10 +23,14 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
+	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/realtime"
+	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
 	"github.com/aBITnav/cloudsql-edge/internal/studio"
 	"github.com/aBITnav/cloudsql-edge/internal/tx"
+	"github.com/aBITnav/cloudsql-edge/internal/vector"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 	"github.com/aBITnav/cloudsql-edge/internal/ws"
 	"github.com/google/uuid"
@@ -35,39 +39,59 @@ import (
 // Server wires together HTTP endpoints, auth, guardrails, RLS, SWR cache, approvals,
 // semantic schema index, pgvector RAG, advisors, DB engine, TX manager, WS tunnel, and MCP.
 type Server struct {
-	cfg       config.Config
-	engine    db.Engine
-	auth      *auth.Authenticator
-	txMgr     *tx.Manager
-	wsTun     *ws.Tunnel
-	mcpSrv    *mcp.Server
-	schemaIdx *schema.Index
-	redactor  *guardrails.Redactor
-	approvals *approvals.Store
-	swrCache  *cache.SWRCache
-	auditLog  *audit.Logger
-	vecCols   map[string]config.VectorCollectionConfig
-	metrics   *observability.Registry
-	limiter   *PrincipalRateLimiter
-	logger    *slog.Logger
-	mux       *http.ServeMux
+	cfg          config.Config
+	engine       db.Engine
+	router       *db.Router
+	auth         *auth.Authenticator
+	txMgr        *tx.Manager
+	wsTun        *ws.Tunnel
+	mcpSrv       *mcp.Server
+	schemaIdx    *schema.Index
+	redactor     *guardrails.Redactor
+	quota        *guardrails.QuotaTracker
+	approvals    *approvals.Store
+	swrCache     *cache.SWRCache
+	auditLog     *audit.Logger
+	embedder     vector.Embedder
+	metricsCat   *metricslayer.Catalog
+	sandboxMgr   *sandbox.Manager
+	realtime     *realtime.Broker
+	restEntities map[string]config.RESTEntityConfig
+	vecCols      map[string]config.VectorCollectionConfig
+	metrics      *observability.Registry
+	limiter      *PrincipalRateLimiter
+	logger       *slog.Logger
+	mux          *http.ServeMux
 }
 
-// NewServer constructs a fully wired HTTP API gateway.
+// NewServer constructs a fully wired HTTP API gateway (single default Engine).
 func NewServer(
 	cfg config.Config,
 	engine db.Engine,
 	authenticator *auth.Authenticator,
 	logger *slog.Logger,
 ) *Server {
+	router := db.NewRouter(engine, cfg.Database.MaxReplicaLagMS, cfg.Database.RYOWWindow)
+	return NewServerWithRouter(cfg, router, authenticator, logger)
+}
+
+// NewServerWithRouter constructs a fully wired HTTP API gateway backed by a multi-DB Router.
+func NewServerWithRouter(
+	cfg config.Config,
+	router *db.Router,
+	authenticator *auth.Authenticator,
+	logger *slog.Logger,
+) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	engine, _ := router.Resolve("default")
 	metrics := observability.NewRegistry()
 	txMgr := tx.NewManager(cfg.Tx, engine)
 	wsTun := ws.NewTunnel(cfg.WebSocket, engine, logger)
 	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
 	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
+	quota := guardrails.NewQuotaTracker(cfg.Guardrails.Quota)
 	approvalSecret := cfg.Approvals.SigningSecret
 	if approvalSecret == "" && len(cfg.Auth.SigningKeys) > 0 {
 		approvalSecret = cfg.Auth.SigningKeys[0].Secret
@@ -75,39 +99,63 @@ func NewServer(
 	approvalStore := approvals.NewStore(cfg.Approvals, engine, approvalSecret)
 	swrCache := cache.NewSWRCache(cfg.Cache)
 	auditLogger := audit.NewLogger(cfg.Audit.MaxEvents, cfg.Audit.SinkPath)
-	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics)
+	if cfg.Audit.WebhookURL != "" {
+		auditLogger.SetWebhookURL(cfg.Audit.WebhookURL)
+	}
+	embedder := vector.NewEmbedder(cfg.Vector.Embedder)
+	metricsCat := metricslayer.NewCatalog(cfg.MetricsLayer)
+	sandboxMgr := sandbox.NewManager(cfg.Sandbox, nil)
+	rtBroker := realtime.NewBroker(cfg.Realtime)
+	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
 	for _, vc := range cfg.Vector.Collections {
 		vecCols[vc.Name] = vc
 	}
+	restEntities := make(map[string]config.RESTEntityConfig, len(cfg.REST.Entities))
+	for _, re := range cfg.REST.Entities {
+		restEntities[re.Name] = re
+	}
 
 	s := &Server{
-		cfg:       cfg,
-		engine:    engine,
-		auth:      authenticator,
-		txMgr:     txMgr,
-		wsTun:     wsTun,
-		mcpSrv:    mcpSrv,
-		schemaIdx: schemaIdx,
-		redactor:  redactor,
-		approvals: approvalStore,
-		swrCache:  swrCache,
-		auditLog:  auditLogger,
-		vecCols:   vecCols,
-		metrics:   metrics,
-		limiter:   limiter,
-		logger:    logger,
-		mux:       http.NewServeMux(),
+		cfg:          cfg,
+		engine:       engine,
+		router:       router,
+		auth:         authenticator,
+		txMgr:        txMgr,
+		wsTun:        wsTun,
+		mcpSrv:       mcpSrv,
+		schemaIdx:    schemaIdx,
+		redactor:     redactor,
+		quota:        quota,
+		approvals:    approvalStore,
+		swrCache:     swrCache,
+		auditLog:     auditLogger,
+		embedder:     embedder,
+		metricsCat:   metricsCat,
+		sandboxMgr:   sandboxMgr,
+		realtime:     rtBroker,
+		restEntities: restEntities,
+		vecCols:      vecCols,
+		metrics:      metrics,
+		limiter:      limiter,
+		logger:       logger,
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
-// Close releases transaction resources cleanly during graceful shutdown.
+// RegisterDatabase registers an additional named DB engine on the multi-DB router (useful for tests/plugins).
+func (s *Server) RegisterDatabase(name string, eng db.Engine) {
+	s.router.Register(name, eng)
+}
+
+// Close releases transaction and sandbox reaper resources cleanly during graceful shutdown.
 func (s *Server) Close(ctx context.Context) {
 	s.txMgr.Close(ctx)
+	s.sandboxMgr.Close()
 }
 
 // Handler returns the root http.Handler with recovery, CORS, security headers, tracing, and logging.
@@ -162,11 +210,38 @@ func (s *Server) registerRoutes() {
 	// F8: Regional SWR Cache tag invalidation
 	s.mux.Handle("POST /v1/cache/invalidate", s.requireAuth(auth.ScopeQueryWrite, s.handleCacheInvalidate))
 
-	// F2: 2-Phase Human-in-the-Loop Approvals API
+	// F2: 2-Phase Human-in-the-Loop Approvals API + 1-Click Revert
 	if s.cfg.Approvals.Enabled {
 		s.mux.Handle("GET /v1/approvals", s.requireAuth(auth.ScopeApprove, s.handleApprovalsList))
 		s.mux.Handle("POST /v1/approvals/{id}/approve", s.requireAuth(auth.ScopeApprove, s.handleApprovalApprove))
 		s.mux.Handle("POST /v1/approvals/{id}/reject", s.requireAuth(auth.ScopeApprove, s.handleApprovalReject))
+		s.mux.Handle("POST /v1/approvals/{id}/revert", s.requireAuth(auth.ScopeApprove, s.handleApprovalRevert))
+	}
+
+	// Ephemeral Cloud SQL PITR Sandboxes
+	s.mux.Handle("GET /v1/sandboxes", s.requireAuth(auth.ScopeQueryRead, s.handleSandboxesList))
+	s.mux.Handle("POST /v1/sandboxes", s.requireAuth(auth.ScopeQueryWrite, s.handleSandboxCreate))
+	s.mux.Handle("DELETE /v1/sandboxes/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleSandboxDelete))
+
+	// Verified Semantic Layer (Business KPIs)
+	if s.cfg.MetricsLayer.Enabled {
+		s.mux.Handle("GET /v1/metrics-catalog", s.requireAuth(auth.ScopeQueryRead, s.handleMetricsCatalog))
+		s.mux.Handle("POST /v1/metrics-catalog/{name}/query", s.requireAuth(auth.ScopeQueryRead, s.handleMetricQuery))
+	}
+
+	// Realtime SSE Push (Postgres LISTEN/NOTIFY + Broker)
+	if s.cfg.Realtime.Enabled {
+		s.mux.Handle("GET /v1/events", s.requireAuth(auth.ScopeQueryRead, s.handleRealtimeEvents))
+		s.mux.Handle("POST /v1/events/publish", s.requireAuth(auth.ScopeQueryWrite, s.handleRealtimePublish))
+	}
+
+	// Declarative Auto-REST CRUD Layer
+	if s.cfg.REST.Enabled {
+		s.mux.Handle("GET /v1/rest/{entity}", s.requireAuth(auth.ScopeQueryRead, s.handleRESTCollection))
+		s.mux.Handle("POST /v1/rest/{entity}", s.requireAuth(auth.ScopeQueryWrite, s.handleRESTCollection))
+		s.mux.Handle("GET /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryRead, s.handleRESTItem))
+		s.mux.Handle("PATCH /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleRESTItem))
+		s.mux.Handle("DELETE /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleRESTItem))
 	}
 
 	// Authenticated WebSocket wire tunnel
@@ -188,8 +263,10 @@ type cacheDirective struct {
 type queryRequest struct {
 	SQL            string          `json:"sql"`
 	Params         []any           `json:"params,omitempty"`
-	RowFormat      string          `json:"row_format,omitempty"` // "object" (default) | "array"
-	Mode           string          `json:"mode,omitempty"`       // "auto" (default) | "read" | "write"
+	Database       string          `json:"database,omitempty"` // Named multi-DB profile (default: "default")
+	Bookmark       string          `json:"bookmark,omitempty"` // RYOW consistency bookmark
+	RowFormat      string          `json:"row_format,omitempty"`
+	Mode           string          `json:"mode,omitempty"`
 	MaxRows        int             `json:"max_rows,omitempty"`
 	TimeoutMS      int             `json:"timeout_ms,omitempty"`
 	DryRun         bool            `json:"dry_run,omitempty"`
@@ -220,7 +297,8 @@ type txBeginRequest struct {
 
 type vectorSearchDTO struct {
 	Collection  string         `json:"collection"`
-	Embedding   []float64      `json:"embedding"`
+	Embedding   []float64      `json:"embedding,omitempty"`
+	QueryText   string         `json:"query_text,omitempty"` // Server-side text embedding for 1-call text-to-RAG
 	HybridQuery string         `json:"hybrid_query,omitempty"`
 	Filter      map[string]any `json:"filter,omitempty"`
 	TopK        int            `json:"top_k,omitempty"`
@@ -306,6 +384,19 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	engine, dbName, err := s.resolveEngine(r, req.Database)
+	if err != nil {
+		s.writeEngineResolveError(w, r, err)
+		return
+	}
+
+	// Cumulative agent work quota pre-flight check
+	if qErr := s.quota.CheckPreFlight(principal.Subject); qErr != nil {
+		s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", qErr.Code, 0, 0, 0, 0, false, "")
+		s.writeError(w, r, http.StatusTooManyRequests, qErr.Code, qErr.Message, qErr.Hint, true, "")
+		return
+	}
+
 	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
 	if rlsErr != nil {
 		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Mint a token with the required RLS claim(s) in attrs (e.g. --attr tenant_id=acme).", false, "")
@@ -339,6 +430,27 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Policy-as-Code ABAC & Change-Window Evaluation
+	if !req.DryRun && len(s.cfg.Guardrails.ABACRules) > 0 {
+		dec := guardrails.EvaluateABAC(s.cfg.Guardrails.ABACRules, guardrails.ABACContext{
+			Principal: principal,
+			Kind:      analysis.Kind,
+			Database:  dbName,
+			Channel:   "http",
+		})
+		if !dec.Allowed {
+			code := "ABAC_POLICY_DENIED"
+			hint := fmt.Sprintf("Blocked by ABAC rule %q.", dec.RuleName)
+			if dec.RequireApproval {
+				code = "ABAC_APPROVAL_REQUIRED"
+				hint = fmt.Sprintf("Policy %q requires 2-phase human approval or dry_run=true.", dec.RuleName)
+			}
+			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", code, 0, 0, 0, 0, false, "")
+			s.writeError(w, r, http.StatusForbidden, code, dec.Message, hint, false, "")
+			return
+		}
+	}
+
 	if s.cfg.Guardrails.BlockUnfilteredWrites && !req.DryRun && guardrails.HasUnfilteredWrite(req.SQL) {
 		s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", "UNFILTERED_WRITE_BLOCKED", 0, 0, 0, 0, false, "")
 		s.writeError(w, r, http.StatusForbidden, "UNFILTERED_WRITE_BLOCKED", "UPDATE or DELETE without a WHERE clause is blocked by gateway policy", "Add an explicit WHERE filter (e.g. WHERE id = $1) and preview with dry_run=true first.", false, "")
@@ -366,7 +478,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// F2: Transactional Dry-Run Sandbox
 	if req.DryRun {
-		res, err := s.engine.DryRun(qCtx, req.SQL, req.Params, db.QueryOptions{
+		res, err := engine.DryRun(qCtx, req.SQL, req.Params, db.QueryOptions{
 			MaxRows:     maxRows,
 			RowFormat:   rowFormat,
 			Target:      db.TargetPrimary,
@@ -387,22 +499,38 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// F4: Pre-flight EXPLAIN Cost Gate for HTTP read queries when enabled
+	// F4: Pre-flight EXPLAIN Cost Gate + Cumulative Agent Cost Quota
 	if analysis.Kind == guardrails.KindRead {
-		if _, costErr := guardrails.CheckQueryCost(qCtx, s.engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false); costErr != nil {
+		est, costErr := guardrails.CheckQueryCost(qCtx, engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false)
+		if costErr != nil {
 			s.metrics.ObserveCostGateBlocked()
 			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", costErr.Code, 0, 0, 0, 0, false, "")
 			s.writeError(w, r, http.StatusUnprocessableEntity, costErr.Code, costErr.Message, costErr.Hint, false, "")
 			return
 		}
-	}
-
-	target := db.TargetPrimary
-	if s.engine.HasReadReplica() {
-		if mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica()) {
-			target = db.TargetReplica
+		if qErr := s.quota.CheckAndConsumeCost(principal.Subject, est.TotalCost); qErr != nil {
+			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", qErr.Code, 0, 0, 0, 0, false, "")
+			s.writeError(w, r, http.StatusTooManyRequests, qErr.Code, qErr.Message, qErr.Hint, true, "")
+			return
 		}
 	}
+
+	// RYOW & Replica-Lag-Aware Routing
+	bookmark := req.Bookmark
+	if bookmark == "" {
+		bookmark = r.Header.Get("X-CloudSQL-Bookmark")
+	}
+	target := db.TargetPrimary
+	routeReason := "primary_default"
+	if engine.HasReadReplica() && (mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica())) {
+		if ok, reason := s.router.ShouldRouteReplica(qCtx, dbName, engine, principal.Subject, bookmark); ok {
+			target = db.TargetReplica
+			routeReason = reason
+		} else {
+			routeReason = reason
+		}
+	}
+	w.Header().Set("X-CloudSQL-Route-Reason", routeReason)
 
 	queryOpts := db.QueryOptions{
 		MaxRows:     maxRows,
@@ -415,9 +543,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	// F8: Regional SWR Read-Through Cache with Singleflight Coalescing (strictly tenant-scoped!)
 	var res *db.QueryResult
 	var cacheStatusStr string
-	if req.Cache != nil && analysis.CanRouteToReplica() && s.cfg.Cache.Enabled {
-		tenantScope := tenantCacheScope(principal, sessionVars)
-		cacheKey := cache.BuildKey(tenantScope, string(s.engine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
+	if req.Cache != nil && analysis.CanRouteToReplica() && s.cfg.Cache.Enabled && target == db.TargetReplica {
+		tenantScope := dbName + "|" + tenantCacheScope(principal, sessionVars)
+		cacheKey := cache.BuildKey(tenantScope, string(engine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
 		entryOpts := cache.EntryOptions{
 			TTL:  time.Duration(req.Cache.TTLMS) * time.Millisecond,
 			SWR:  time.Duration(req.Cache.SWRMS) * time.Millisecond,
@@ -425,13 +553,13 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		var cacheStatus cache.Status
 		res, cacheStatus, err = s.swrCache.GetOrLoad(qCtx, cacheKey, entryOpts, func(loadCtx context.Context) (*db.QueryResult, error) {
-			return s.engine.Query(loadCtx, req.SQL, req.Params, queryOpts)
+			return engine.Query(loadCtx, req.SQL, req.Params, queryOpts)
 		})
 		cacheStatusStr = string(cacheStatus)
 		s.metrics.ObserveCache(cacheStatusStr)
 		w.Header().Set("X-CloudSQL-Cache", cacheStatusStr)
 	} else {
-		res, err = s.engine.Query(qCtx, req.SQL, req.Params, queryOpts)
+		res, err = engine.Query(qCtx, req.SQL, req.Params, queryOpts)
 	}
 
 	if err != nil {
@@ -441,7 +569,15 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Invalidate cache tags on writes when requested.
+	// Emit RYOW bookmark after any mutating query so immediate follow-up reads stay consistent.
+	if analysis.Kind != guardrails.KindRead && analysis.Kind != guardrails.KindExplain {
+		bm := s.router.RecordWrite(dbName, principal.Subject)
+		w.Header().Set("X-CloudSQL-Bookmark", bm)
+	}
+
+	// Consume row-scan quota after execution.
+	_ = s.quota.CheckAndConsumeRows(principal.Subject, int64(res.RowCount))
+
 	if len(req.InvalidateTags) > 0 {
 		s.swrCache.InvalidateTags(req.InvalidateTags)
 	}
@@ -582,22 +718,32 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		vecNames = append(vecNames, vc.Name)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":           version.Version,
-		"dialect":           s.engine.Dialect(),
-		"has_read_replica":  s.engine.HasReadReplica(),
-		"rls_enabled":       s.cfg.Database.RLS.Enabled,
-		"cost_gate_enabled": s.cfg.Guardrails.CostGate.Enabled,
-		"pii_redaction":     s.cfg.Guardrails.PII.Enabled,
-		"xml_mcp_fencing":   s.cfg.Guardrails.PII.FenceMCPOutput,
-		"approvals_backend": s.approvals.BackendName(),
-		"swr_cache_enabled": s.cfg.Cache.Enabled,
-		"ndjson_streaming":  true,
-		"sql_linter":        true,
-		"audit_telemetry":   s.cfg.Audit.Enabled,
+		"version":            version.Version,
+		"dialect":            s.engine.Dialect(),
+		"databases":          s.router.Names(),
+		"has_read_replica":   s.engine.HasReadReplica(),
+		"rls_enabled":        s.cfg.Database.RLS.Enabled,
+		"cost_gate_enabled":  s.cfg.Guardrails.CostGate.Enabled,
+		"quota_enabled":      s.cfg.Guardrails.Quota.Enabled,
+		"abac_rules_count":   len(s.cfg.Guardrails.ABACRules),
+		"pii_redaction":      s.cfg.Guardrails.PII.Enabled,
+		"xml_mcp_fencing":    s.cfg.Guardrails.PII.FenceMCPOutput,
+		"approvals_backend":  s.approvals.BackendName(),
+		"swr_cache_enabled":  s.cfg.Cache.Enabled,
+		"cache_backend":      s.cfg.Cache.Backend,
+		"ndjson_streaming":   true,
+		"sql_linter":         true,
+		"audit_telemetry":    s.cfg.Audit.Enabled,
+		"realtime_sse":       s.cfg.Realtime.Enabled,
+		"rest_crud_enabled":  s.cfg.REST.Enabled,
+		"semantic_metrics":   len(s.cfg.MetricsLayer.Metrics),
+		"sandbox_pitr":       s.cfg.Sandbox.Enabled,
+		"server_embedder":    s.embedder != nil,
 		"vector_collections": vecNames,
-		"mcp_enabled":       s.cfg.MCP.Enabled,
-		"ws_tunnel_enabled": s.cfg.WebSocket.Enabled,
-		"tx_enabled":        s.cfg.Tx.Enabled,
+		"mcp_enabled":        s.cfg.MCP.Enabled,
+		"ws_tunnel_enabled":  s.cfg.WebSocket.Enabled,
+		"tx_enabled":         s.cfg.Tx.Enabled,
+		"otel_tracing":       s.cfg.Tracing.Enabled,
 	})
 }
 
@@ -999,9 +1145,28 @@ func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveTimeout(principal, 0))
 	defer cancel()
+
+	// Server-side text-to-hybrid-RAG embedding when query_text is supplied instead of raw embedding.
+	emb := req.Embedding
+	if len(emb) == 0 && strings.TrimSpace(req.QueryText) != "" {
+		if s.embedder == nil {
+			s.writeError(w, r, http.StatusBadRequest, "EMBEDDER_NOT_CONFIGURED", "query_text requires vector.embedder.provider (gemini or mock)", "Configure vector.embedder or pass a precomputed 'embedding' array.", false, "")
+			return
+		}
+		var embErr error
+		emb, embErr = s.embedder.Embed(ctx, req.QueryText, colCfg.Dimensions)
+		if embErr != nil {
+			s.writeError(w, r, http.StatusBadGateway, "EMBEDDING_FAILED", embErr.Error(), "Check vector.embedder credentials and network connectivity.", true, "")
+			return
+		}
+		if req.HybridQuery == "" {
+			req.HybridQuery = req.QueryText
+		}
+	}
+
 	matches, err := s.engine.VectorSearch(ctx, colCfg, db.VectorSearchRequest{
 		Collection:  req.Collection,
-		Embedding:   req.Embedding,
+		Embedding:   emb,
 		HybridQuery: req.HybridQuery,
 		Filter:      req.Filter,
 		TopK:        topK,
@@ -1175,6 +1340,14 @@ func (s *Server) middlewareChain(next http.Handler) http.Handler {
 		}
 
 		ctx := context.WithValue(r.Context(), reqIDKey{}, reqID)
+		if s.cfg.Tracing.Enabled {
+			var span interface{ End(...interface{}) }
+			_ = span
+			spanCtx, otelSpan := observability.StartHTTPSpan(r.WithContext(ctx), r.Method+" "+r.URL.Path)
+			defer otelSpan.End()
+			observability.InjectTraceHeaders(spanCtx, w.Header())
+			ctx = spanCtx
+		}
 		r = r.WithContext(ctx)
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}

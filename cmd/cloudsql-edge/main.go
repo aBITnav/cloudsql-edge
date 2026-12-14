@@ -60,6 +60,8 @@ func run(args []string) error {
 		return runCodegen(args[1:])
 	case "init":
 		return runInit(args[1:])
+	case "gate":
+		return runGate(args[1:])
 	case "validate-config":
 		return runValidateConfig(args[1:])
 	case "version", "--version", "-v":
@@ -142,13 +144,14 @@ func runServe(args []string) error {
 	}
 
 	rootCtx := context.Background()
-	engine, err := db.Open(rootCtx, cfg.Database)
+	router, err := db.OpenAll(rootCtx, cfg)
 	if err != nil {
-		return fmt.Errorf("init database engine: %w", err)
+		return fmt.Errorf("init database router: %w", err)
 	}
-	defer func() { _ = engine.Close() }()
+	defer func() { _ = router.Close() }()
+	engine, _ := router.Resolve("default")
 
-	apiServer := httpapi.NewServer(cfg, engine, authenticator, logger)
+	apiServer := httpapi.NewServerWithRouter(cfg, router, authenticator, logger)
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.Addr,
 		Handler:           apiServer.Handler(),
@@ -339,6 +342,7 @@ Usage:
   cloudsql-edge token verify --secret <32+ chars> --token <jwt>
   cloudsql-edge codegen --config <yaml> [--out src/cloudsql-rpc.ts]
   cloudsql-edge init --client <antigravity|cursor|claude|gemini-cli> --url <gateway-url> [--secret <32+ chars>] [--out-dir .]
+  cloudsql-edge gate --files <glob> [--dialect postgres|mysql|sqlserver] [--fail-on error|warn] [--markdown]
   cloudsql-edge validate-config --config <path>
   cloudsql-edge version
 `)

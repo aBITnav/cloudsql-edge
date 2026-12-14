@@ -182,6 +182,8 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
 		return openPostgres(ctx, cfg)
 	case config.EngineMySQL:
 		return openMySQL(ctx, cfg)
+	case config.EngineSQLServer:
+		return openSQLServer(ctx, cfg)
 	case config.EngineMock:
 		return NewMockEngine(), nil
 	default:

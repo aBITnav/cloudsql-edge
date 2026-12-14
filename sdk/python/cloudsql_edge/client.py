@@ -92,6 +92,8 @@ class CloudSQLEdgeClient:
         sql: str,
         params: list[Any] | None = None,
         *,
+        database: str | None = None,
+        bookmark: str | None = None,
         mode: str = "auto",
         row_format: str = "object",
         max_rows: int | None = None,
@@ -105,6 +107,10 @@ class CloudSQLEdgeClient:
             "mode": mode,
             "row_format": row_format,
         }
+        if database:
+            body["database"] = database
+        if bookmark:
+            body["bookmark"] = bookmark
         if max_rows is not None:
             body["max_rows"] = max_rows
         if dry_run:
@@ -150,13 +156,18 @@ class CloudSQLEdgeClient:
     def vector_search(
         self,
         collection: str,
-        embedding: list[float],
+        embedding: list[float] | None = None,
         *,
+        query_text: str | None = None,
         hybrid_query: str | None = None,
         filter: dict[str, Any] | None = None,
         top_k: int = 10,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"collection": collection, "embedding": embedding, "top_k": top_k}
+        body: dict[str, Any] = {"collection": collection, "top_k": top_k}
+        if embedding is not None:
+            body["embedding"] = embedding
+        if query_text:
+            body["query_text"] = query_text
         if hybrid_query:
             body["hybrid_query"] = hybrid_query
         if filter:
@@ -190,6 +201,39 @@ class CloudSQLEdgeClient:
 
     def capabilities(self) -> dict[str, Any]:
         return self._request("GET", "/v1/capabilities")
+
+    def revert_proposal(self, approval_id: str, *, revert_sql: str | None = None, revert_params: list[Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if revert_sql:
+            body["revert_sql"] = revert_sql
+        if revert_params is not None:
+            body["revert_params"] = revert_params
+        return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/revert", body)
+
+    def list_metrics(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/metrics-catalog")
+
+    def query_metric(self, metric_name: str, params: dict[str, Any] | None = None, *, database: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if params:
+            body["params"] = params
+        if database:
+            body["database"] = database
+        return self._request("POST", f"/v1/metrics-catalog/{urllib.parse.quote(metric_name)}/query", body)
+
+    def create_sandbox(self, *, point_in_time: str | None = None, ttl_seconds: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if point_in_time:
+            body["point_in_time"] = point_in_time
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        return self._request("POST", "/v1/sandboxes", body)
+
+    def delete_sandbox(self, sandbox_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id)}")
+
+    def publish_event(self, channel: str, payload: Any) -> dict[str, Any]:
+        return self._request("POST", "/v1/events/publish", {"channel": channel, "payload": payload})
 
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})

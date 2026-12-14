@@ -1,0 +1,38 @@
+name: "cloudsql-edge SQL Regression Gate"
+description: "Lint SQL & migration files in Pull Requests to catch unfiltered writes, SELECT *, leading-wildcard LIKE, and dialect bugs before merge."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  files:
+    description: "Glob pattern or comma-separated SQL files to check (e.g. 'migrations/*.sql')"
+    required: true
+  dialect:
+    description: "Target Cloud SQL dialect (postgres | mysql | sqlserver)"
+    required: false
+    default: "postgres"
+  fail-on:
+    description: "Minimum severity to fail the PR check (critical | error | warn | info)"
+    required: false
+    default: "error"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.27"
+    - name: Run cloudsql-edge SQL regression gate
+      shell: bash
+      run: |
+        go run ${{ github.action_path }}/cmd/cloudsql-edge gate \
+          --files "${{ inputs.files }}" \
+          --dialect "${{ inputs.dialect }}" \
+          --fail-on "${{ inputs.fail-on }}" \
+          --markdown >> "$GITHUB_STEP_SUMMARY"
+        go run ${{ github.action_path }}/cmd/cloudsql-edge gate \
+          --files "${{ inputs.files }}" \
+          --dialect "${{ inputs.dialect }}" \
+          --fail-on "${{ inputs.fail-on }}"

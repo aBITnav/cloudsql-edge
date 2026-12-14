@@ -19,7 +19,7 @@ server:
   public_base_url: "https://cloudsql-edge.example.com"
 
 database:
-  engine: postgres # postgres | mysql | mock
+  engine: postgres # postgres | mysql | sqlserver | mock
   instance: "my-gcp-project:us-central1:prod-pg"
   read_replica_instance: "my-gcp-project:us-central1:prod-pg-replica"
   database: "appdb"
@@ -28,6 +28,8 @@ database:
   ip_type: private # private | psc | public
   lazy_refresh: true # Recommended for Cloud Run CPU throttling
   auto_read_split: true
+  max_replica_lag_ms: 1500 # Fall back to primary if replica lags > 1.5s
+  ryow_window: 5s # Pin caller reads to primary for 5s after a write (Read-Your-Own-Writes)
   query_exec_mode: exec # Pool-safe mode (prevents PgBouncer prepared-statement collisions)
   rls:
     enabled: true
@@ -40,6 +42,23 @@ database:
   max_conn_lifetime: 30m
   max_conn_idle_time: 5m
   connect_timeout: 10s
+
+# Optional additional logical database profiles for multi-instance routing (`database: "analytics"` / `X-CloudSQL-Database`)
+databases: {}
+#  analytics:
+#    engine: postgres
+#    instance: "my-gcp-project:us-central1:analytics-pg"
+#    database: "warehouse"
+#    user: "cloudsql-edge-sa@my-gcp-project.iam"
+#    iam_auth: true
+#    ip_type: private
+#  legacy_erp:
+#    engine: sqlserver
+#    instance: "my-gcp-project:us-central1:erp-mssql"
+#    database: "erp"
+#    user: "sqlserver"
+#    password: "${LEGACY_ERP_PASSWORD}"
+#    ip_type: private
 
 auth:
   issuer: "cloudsql-edge"
@@ -67,6 +86,7 @@ guardrails:
   read_only_global: false
   allow_multi_statement: false
   block_ddl: true
+  block_unfiltered_writes: true # Reject UPDATE/DELETE missing a WHERE clause
   rate_limit_rps: 100
   rate_limit_burst: 200
   cost_gate:
@@ -76,6 +96,15 @@ guardrails:
     max_plan_cost: 50000
     max_plan_rows: 100000
     block_seq_scan_above_rows: 50000
+  quota:
+    enabled: true
+    max_explain_cost_per_min: 500000
+    max_rows_per_hour: 100000
+  abac_rules:
+    - name: "no_weekend_writes_for_agents"
+      effect: deny
+      expression: "channel == 'mcp' && kind == 'write' && weekday_utc >= 6"
+      reason: "Autonomous agent writes are frozen during weekend change windows (UTC)."
   pii:
     enabled: true
     apply_to_http: false
@@ -112,6 +141,10 @@ approvals:
 
 cache:
   enabled: true
+  backend: memory # "memory" (per-replica LRU) | "redis" (Memorystore Redis/Valkey L2 + Pub/Sub invalidation)
+  redis_addr: "" # e.g. "10.0.0.10:6379" when backend: redis
+  redis_password: ""
+  redis_db: 0
   max_entries: 2048
   default_ttl: 10s
   default_swr: 60s
@@ -120,6 +153,10 @@ vector:
   enabled: true
   default_top_k: 10
   max_top_k: 50
+  embedder:
+    provider: "" # "" (client supplies embedding) | "gemini" (text-embedding-004) | "mock"
+    api_key: "" # e.g. "${GEMINI_API_KEY}"
+    model: "text-embedding-004"
   collections:
     - name: "knowledge_base"
       table: "public.documents"
@@ -129,6 +166,56 @@ vector:
       fts_column: "fts_tsv"
       metadata_columns: ["category", "source_url"]
       dimensions: 768
+
+metrics_layer:
+  enabled: true
+  metrics:
+    - name: "active_tenant_users"
+      description: "Verified count of active users in the caller's tenant"
+      sql: "SELECT COUNT(*) AS active_users FROM users WHERE tenant_id = $1 AND active = true"
+      dimensions: ["tenant_id"]
+      time_grain: "day"
+      params:
+        - name: "tenant_id"
+          type: "string"
+          source: "claim.tenant_id"
+
+sandbox:
+  enabled: false # Enable to let agents spin up TTL-bounded Cloud SQL PITR clones via sqladmin/v1
+  project: "my-gcp-project"
+  source_instance: "prod-pg"
+  default_ttl: 30m
+  max_ttl: 4h
+  max_active: 3
+  mock_mode: false
+
+realtime:
+  enabled: true
+  allowed_channels: ["orders_changed", "approvals"]
+  max_subscribers: 256
+  heartbeat_interval: 20s
+
+rest:
+  enabled: true
+  default_limit: 50
+  max_limit: 500
+  entities:
+    - name: "users"
+      table: "users"
+      id_column: "id"
+      columns: ["id", "email", "name", "active", "role"]
+      writable_columns: ["name", "active"]
+      allowed_methods: ["GET", "PATCH"]
+
+audit:
+  capacity: 2000
+  sink_path: "" # Optional local JSONL file path
+  webhook_url: "" # Optional SIEM / BigQuery / Splunk async HTTP collector URL
+
+tracing:
+  enabled: true
+  service_name: "cloudsql-edge"
+  sample_ratio: 1.0
 
 mcp:
   enabled: true
@@ -157,8 +244,10 @@ mcp:
           description: "Exact email address to search"
           required: true
     - name: "update_user_display_name"
-      description: "Propose renaming a user inside the caller's tenant (dry-run + human approval required)"
+      description: "Propose renaming a user inside the caller's tenant (dry-run + human approval + 1-click revert)"
       sql: "UPDATE users SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name"
+      pre_image_sql: "SELECT id, name FROM users WHERE tenant_id = $2 AND id = $3"
+      revert_sql: "UPDATE users SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name"
       read_only: false
       require_approval: true
       params:

@@ -50,13 +50,24 @@ type Principal struct {
 	ReadOnly     bool              `json:"read_only"`
 	MaxRows      int               `json:"max_rows,omitempty"`
 	TimeoutMS    int               `json:"timeout_ms,omitempty"`
-	RateLimitRPS float64           `json:"rate_limit_rps,omitempty"`
-	Attributes   map[string]string `json:"attrs,omitempty"` // Signed multi-tenant claims for RLS & authenticated params
+	RateLimitRPS     float64           `json:"rate_limit_rps,omitempty"`
+	Attributes       map[string]string `json:"attrs,omitempty"`             // Signed multi-tenant claims for RLS & authenticated params
+	AllowedDatabases []string          `json:"allowed_databases,omitempty"` // Optional multi-DB routing allowlist
 }
 
-// ClaimValue resolves a claim expression such as "sub", "tenant_id", or "claim.tenant_id".
+// CanAccessDatabase verifies whether the principal may target a named database profile.
+func (p Principal) CanAccessDatabase(name string) bool {
+	if name == "" || name == "default" || len(p.AllowedDatabases) == 0 {
+		return true
+	}
+	return slices.Contains(p.AllowedDatabases, "*") || slices.Contains(p.AllowedDatabases, name)
+}
+
+// ClaimValue resolves a claim expression such as "sub", "tenant_id", "claim.tenant_id", or "claim:tenant_id".
 func (p Principal) ClaimValue(expr string) (string, bool) {
-	key := strings.TrimPrefix(strings.TrimSpace(expr), "claim.")
+	key := strings.TrimSpace(expr)
+	key = strings.TrimPrefix(key, "claim.")
+	key = strings.TrimPrefix(key, "claim:")
 	key = strings.TrimPrefix(key, "${claim.")
 	key = strings.TrimSuffix(key, "}")
 	switch key {
@@ -122,8 +133,9 @@ type Claims struct {
 	ReadOnly     bool              `json:"read_only,omitempty"`
 	MaxRows      int               `json:"max_rows,omitempty"`
 	TimeoutMS    int               `json:"timeout_ms,omitempty"`
-	RateLimitRPS float64           `json:"rate_limit_rps,omitempty"`
-	Attributes   map[string]string `json:"attrs,omitempty"`
+	RateLimitRPS     float64           `json:"rate_limit_rps,omitempty"`
+	Attributes       map[string]string `json:"attrs,omitempty"`
+	AllowedDatabases []string          `json:"allowed_databases,omitempty"`
 }
 
 type jwtHeader struct {
@@ -150,8 +162,9 @@ type hashedAPIKey struct {
 	readOnly     bool
 	maxRows      int
 	timeoutMS    int
-	rateLimitRPS float64
-	attributes   map[string]string
+	rateLimitRPS     float64
+	attributes       map[string]string
+	allowedDatabases []string
 }
 
 // Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, and static API keys.
@@ -208,8 +221,9 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 			readOnly:     ak.ReadOnly,
 			maxRows:      ak.MaxRows,
 			timeoutMS:    ak.TimeoutMS,
-			rateLimitRPS: ak.RateLimitPS,
-			attributes:   cloneStringMap(ak.Attributes),
+			rateLimitRPS:     ak.RateLimitPS,
+			attributes:       cloneStringMap(ak.Attributes),
+			allowedDatabases: append([]string(nil), ak.AllowedDatabases...),
 		})
 	}
 	return a, nil
@@ -297,8 +311,9 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, rawToken string) 
 					ReadOnly:     k.readOnly,
 					MaxRows:      k.maxRows,
 					TimeoutMS:    k.timeoutMS,
-					RateLimitRPS: k.rateLimitRPS,
-					Attributes:   cloneStringMap(k.attributes),
+					RateLimitRPS:     k.rateLimitRPS,
+					Attributes:       cloneStringMap(k.attributes),
+					AllowedDatabases: append([]string(nil), k.allowedDatabases...),
 				}, nil
 			}
 		}
@@ -392,8 +407,9 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 		ReadOnly:     claims.ReadOnly,
 		MaxRows:      claims.MaxRows,
 		TimeoutMS:    claims.TimeoutMS,
-		RateLimitRPS: claims.RateLimitRPS,
-		Attributes:   cloneStringMap(claims.Attributes),
+		RateLimitRPS:     claims.RateLimitRPS,
+		Attributes:       cloneStringMap(claims.Attributes),
+		AllowedDatabases: append([]string(nil), claims.AllowedDatabases...),
 	}, nil
 }
 
