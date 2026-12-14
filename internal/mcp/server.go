@@ -13,12 +13,15 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/docstore"
 	"github.com/aBITnav/cloudsql-edge/internal/finops"
 	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/kv"
 	"github.com/aBITnav/cloudsql-edge/internal/memory"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/olap"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
 	"github.com/aBITnav/cloudsql-edge/internal/vector"
@@ -49,6 +52,9 @@ type Server struct {
 	memStore    *memory.Store
 	bqFed       *gcp.BigQueryFederatedClient
 	finops      *finops.Tracker
+	kvEngine    *kv.Engine
+	docEngine   *docstore.Engine
+	olapEngine  *olap.Engine
 	custom      map[string]config.MCPToolSpec
 	vecCols     map[string]config.VectorCollectionConfig
 }
@@ -117,6 +123,49 @@ func (s *Server) SetV3Services(mem *memory.Store, bq *gcp.BigQueryFederatedClien
 	s.memStore = mem
 	s.bqFed = bq
 	s.finops = fo
+}
+
+// SetV4Engines attaches optional v4.0 Polyglot KV (Redis/Valkey), Document Store, and ClickHouse OLAP engines to MCP.
+func (s *Server) SetV4Engines(kvEng *kv.Engine, docEng *docstore.Engine, olapEng *olap.Engine) {
+	s.kvEngine = kvEng
+	s.docEngine = docEng
+	s.olapEngine = olapEng
+}
+
+// ToolDescriptor is an exported tool definition for direct in-process embedding (pkg/adk) without HTTP/CLI.
+type ToolDescriptor struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+}
+
+// ListToolsDirect returns all enabled tools in-process for embeddable Go ADK toolsets.
+func (s *Server) ListToolsDirect() []ToolDescriptor {
+	raw := s.listTools()
+	out := make([]ToolDescriptor, len(raw))
+	for i, t := range raw {
+		out[i] = ToolDescriptor{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.InputSchema,
+			Annotations: t.Annotations,
+		}
+	}
+	return out
+}
+
+// CallToolDirect invokes any MCP tool in-process with the caller's Principal (zero HTTP/CLI overhead).
+func (s *Server) CallToolDirect(ctx context.Context, principal auth.Principal, name string, args map[string]any) (any, string, bool) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	res := s.callTool(ctx, principal, toolCallParams{Name: name, Arguments: args})
+	text := ""
+	if len(res.Content) > 0 {
+		text = res.Content[0].Text
+	}
+	return res.StructuredContent, text, res.IsError
 }
 
 type rpcRequest struct {
@@ -660,6 +709,109 @@ func (s *Server) listTools() []toolDefinition {
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
 	})
+	if s.kvEngine != nil && s.kvEngine.Enabled() {
+		tools = append(tools,
+			toolDefinition{
+				Name:        "cloudsql_kv_get",
+				Description: "Read a tenant-isolated Redis/Valkey/Memorystore/ElastiCache key with automatic PII redaction.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key": map[string]any{"type": "string", "description": "Logical key name (auto-scoped to tenant prefix)"},
+					},
+					"required": []string{"key"},
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_kv_set",
+				Description: "Write a tenant-isolated Redis/Valkey key with optional TTL and dry_run preview.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key":         map[string]any{"type": "string"},
+						"value":       map[string]any{"type": "string"},
+						"ttl_seconds": map[string]any{"type": "integer"},
+						"dry_run":     map[string]any{"type": "boolean"},
+					},
+					"required": []string{"key", "value"},
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_kv_scan",
+				Description: "Safely scan bounded Redis/Valkey keys strictly within the caller's tenant prefix (never runs global KEYS *).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"pattern": map[string]any{"type": "string"},
+						"limit":   map[string]any{"type": "integer"},
+					},
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_kv_delete",
+				Description: "Delete a single tenant-isolated Redis/Valkey key (supports dry_run=true preview).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key":     map[string]any{"type": "string"},
+						"dry_run": map[string]any{"type": "boolean"},
+					},
+					"required": []string{"key"},
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
+			},
+		)
+	}
+	if s.docEngine != nil && s.docEngine.Enabled() {
+		tools = append(tools,
+			toolDefinition{
+				Name:        "cloudsql_doc_find",
+				Description: "Query a governed Firestore/MongoDB/Cosmos collection with mandatory server-side tenant_id injection and PII redaction.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"collection": map[string]any{"type": "string"},
+						"filter":     map[string]any{"type": "object"},
+						"limit":      map[string]any{"type": "integer"},
+					},
+					"required": []string{"collection"},
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_doc_insert",
+				Description: "Insert a tenant-stamped document into an allowlisted collection (supports dry_run=true preview).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"collection": map[string]any{"type": "string"},
+						"document":   map[string]any{"type": "object"},
+						"dry_run":    map[string]any{"type": "boolean"},
+					},
+					"required": []string{"collection", "document"},
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false},
+			},
+		)
+	}
+	if s.olapEngine != nil && s.olapEngine.Enabled() {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_olap_query",
+			Description: "Execute a governed read-only ClickHouse / OLAP analytical SQL query with verified tenant_id binding and byte caps.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sql":               map[string]any{"type": "string"},
+					"max_bytes_to_read": map[string]any{"type": "integer"},
+				},
+				"required": []string{"sql"},
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		})
+	}
 
 	// Append operator-configured declarative tools (hiding claim-injected authenticated params from LLM schema!).
 	for _, spec := range s.cfg.Tools {
@@ -1083,6 +1235,103 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		slow, _ := s.engine.SlowQueries(qCtx, 15)
 		recs := guardrails.RecommendIndexes(s.engine.Dialect(), fks, slow, s.planMonitor.Regressions())
 		return okToolResult(map[string]any{"dialect": s.engine.Dialect(), "recommendations": recs}, false)
+
+	case "cloudsql_kv_get":
+		if s.kvEngine == nil || !s.kvEngine.Enabled() {
+			return errToolResult("KV_DISABLED", "kv engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		key, _ := p.Arguments["key"].(string)
+		res, err := s.kvEngine.Get(qCtx, tenant, key)
+		if err != nil {
+			return errToolResult("KV_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, s.guardrails.PII.FenceMCPOutput)
+
+	case "cloudsql_kv_set":
+		if s.kvEngine == nil || !s.kvEngine.Enabled() {
+			return errToolResult("KV_DISABLED", "kv engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		key, _ := p.Arguments["key"].(string)
+		val, _ := p.Arguments["value"].(string)
+		ttl := intArg(p.Arguments["ttl_seconds"])
+		dryRun, _ := p.Arguments["dry_run"].(bool)
+		res, err := s.kvEngine.Set(qCtx, tenant, key, val, ttl, dryRun, principal.ReadOnly)
+		if err != nil {
+			return errToolResult("KV_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, false)
+
+	case "cloudsql_kv_scan":
+		if s.kvEngine == nil || !s.kvEngine.Enabled() {
+			return errToolResult("KV_DISABLED", "kv engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		pat, _ := p.Arguments["pattern"].(string)
+		lim := intArg(p.Arguments["limit"])
+		res, err := s.kvEngine.Scan(qCtx, tenant, pat, lim)
+		if err != nil {
+			return errToolResult("KV_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, false)
+
+	case "cloudsql_kv_delete":
+		if s.kvEngine == nil || !s.kvEngine.Enabled() {
+			return errToolResult("KV_DISABLED", "kv engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		key, _ := p.Arguments["key"].(string)
+		dryRun, _ := p.Arguments["dry_run"].(bool)
+		res, err := s.kvEngine.Delete(qCtx, tenant, key, dryRun, principal.ReadOnly)
+		if err != nil {
+			return errToolResult("KV_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, false)
+
+	case "cloudsql_doc_find":
+		if s.docEngine == nil || !s.docEngine.Enabled() {
+			return errToolResult("DOCSTORE_DISABLED", "docstore engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		col, _ := p.Arguments["collection"].(string)
+		flt, _ := p.Arguments["filter"].(map[string]any)
+		lim := intArg(p.Arguments["limit"])
+		res, err := s.docEngine.Find(qCtx, tenant, docstore.FindRequest{Collection: col, Filter: flt, Limit: lim})
+		if err != nil {
+			return errToolResult("DOCSTORE_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, s.guardrails.PII.FenceMCPOutput)
+
+	case "cloudsql_doc_insert":
+		if s.docEngine == nil || !s.docEngine.Enabled() {
+			return errToolResult("DOCSTORE_DISABLED", "docstore engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		col, _ := p.Arguments["collection"].(string)
+		doc, _ := p.Arguments["document"].(map[string]any)
+		dryRun, _ := p.Arguments["dry_run"].(bool)
+		res, err := s.docEngine.Insert(qCtx, tenant, docstore.WriteRequest{Collection: col, Document: doc, DryRun: dryRun}, principal.ReadOnly)
+		if err != nil {
+			return errToolResult("DOCSTORE_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, false)
+
+	case "cloudsql_olap_query":
+		if s.olapEngine == nil || !s.olapEngine.Enabled() {
+			return errToolResult("OLAP_DISABLED", "olap engine is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		sqlText, _ := p.Arguments["sql"].(string)
+		var maxBytes int64
+		if mb, ok := p.Arguments["max_bytes_to_read"].(float64); ok {
+			maxBytes = int64(mb)
+		}
+		res, err := s.olapEngine.Query(qCtx, tenant, olap.QueryRequest{SQL: sqlText, MaxBytesToRead: maxBytes})
+		if err != nil {
+			return errToolResult("OLAP_ERROR", err.Error(), "")
+		}
+		return s.formatQueryToolResultFor(principal, res)
 	}
 
 	// Declarative custom tools (with Authenticated Parameters & optional 2-Phase Human Approval!)

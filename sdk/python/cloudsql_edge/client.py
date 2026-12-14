@@ -332,6 +332,52 @@ class CloudSQLEdgeClient:
     def anonymize_sandbox(self, sandbox_id: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id)}/anonymize", {})
 
+    # --- v4.0 Polyglot KV (Redis/Valkey), Document Store & ClickHouse OLAP ---
+
+    def kv_get(self, key: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/kv/get", {"key": key})
+
+    def kv_set(self, key: str, value: str, *, ttl_seconds: int | None = None, dry_run: bool = False) -> dict[str, Any]:
+        body: dict[str, Any] = {"key": key, "value": value, "dry_run": dry_run}
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        return self._request("POST", "/v1/kv/set", body)
+
+    def kv_delete(self, key: str, *, dry_run: bool = False) -> dict[str, Any]:
+        return self._request("DELETE", "/v1/kv/delete", {"key": key, "dry_run": dry_run})
+
+    def kv_scan(self, pattern: str = "*", *, limit: int = 100) -> dict[str, Any]:
+        qs = urllib.parse.urlencode({"pattern": pattern, "limit": limit})
+        return self._request("GET", f"/v1/kv/keys?{qs}")
+
+    def kv_command(self, command: str, args: list[str], *, dry_run: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/v1/kv/command", {"command": command, "args": args, "dry_run": dry_run})
+
+    def doc_find(self, collection: str, flt: dict[str, Any] | None = None, *, projection: list[str] | None = None, limit: int = 50) -> dict[str, Any]:
+        body: dict[str, Any] = {"collection": collection, "limit": limit}
+        if flt:
+            body["filter"] = flt
+        if projection:
+            body["projection"] = projection
+        return self._request("POST", "/v1/docs/find", body)
+
+    def doc_insert(self, collection: str, document: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/v1/docs/insert", {"collection": collection, "document": document, "dry_run": dry_run})
+
+    def doc_update(self, collection: str, flt: dict[str, Any], update: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/v1/docs/update", {"collection": collection, "filter": flt, "update": update, "dry_run": dry_run})
+
+    def doc_delete(self, collection: str, flt: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/v1/docs/delete", {"collection": collection, "filter": flt, "dry_run": dry_run})
+
+    def olap_query(self, sql: str, *, params: dict[str, str] | None = None, max_bytes_to_read: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"sql": sql}
+        if params:
+            body["params"] = params
+        if max_bytes_to_read is not None:
+            body["max_bytes_to_read"] = max_bytes_to_read
+        return self._request("POST", "/v1/olap/query", body)
+
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
 

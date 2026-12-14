@@ -332,6 +332,76 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Reloaded"}},
 				},
 			},
+			"/v1/kv/get": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvGet",
+					"summary":     "Read a tenant-isolated Redis/Valkey/Memorystore/ElastiCache key with automatic PII redaction",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV value"}},
+				},
+			},
+			"/v1/kv/set": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvSet",
+					"summary":     "Write a tenant-isolated Redis/Valkey key with optional TTL and dry_run preview",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV set result"}},
+				},
+			},
+			"/v1/kv/delete": map[string]any{
+				"delete": map[string]any{
+					"operationId": "kvDelete",
+					"summary":     "Delete a tenant-isolated Redis/Valkey key with dry_run support",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV delete result"}},
+				},
+			},
+			"/v1/kv/keys": map[string]any{
+				"get": map[string]any{
+					"operationId": "kvScan",
+					"summary":     "Bounded tenant-scoped Redis SCAN (never executes global KEYS *)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Tenant-scoped key list"}},
+				},
+			},
+			"/v1/kv/command": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvCommand",
+					"summary":     "Execute an allowlisted Redis/Valkey command with tenant prefix isolation and dangerous-command blocking",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV command result"}},
+				},
+			},
+			"/v1/docs/find": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreFind",
+					"summary":     "Query a Firestore/MongoDB/Cosmos collection with mandatory server-side tenant_id overwrite and NoSQL injection blocking",
+					"responses":   map[string]any{"200": map[string]any{"description": "Matched documents"}},
+				},
+			},
+			"/v1/docs/insert": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreInsert",
+					"summary":     "Insert a tenant-stamped document into an allowlisted collection (supports dry_run)",
+					"responses":   map[string]any{"201": map[string]any{"description": "Insert result"}},
+				},
+			},
+			"/v1/docs/update": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreUpdate",
+					"summary":     "Update tenant-scoped documents (blocks unfiltered updates and tenant_id mutation)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Update result"}},
+				},
+			},
+			"/v1/docs/delete": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreDelete",
+					"summary":     "Delete tenant-scoped documents (blocks unfiltered collection wipes)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Delete result"}},
+				},
+			},
+			"/v1/olap/query": map[string]any{
+				"post": map[string]any{
+					"operationId": "olapQuery",
+					"summary":     "Execute a governed read-only ClickHouse / OLAP SQL query with verified tenant_id binding and byte caps",
+					"responses":   map[string]any{"200": map[string]any{"description": "OLAP query rows"}},
+				},
+			},
 			"/.well-known/oauth-protected-resource": map[string]any{
 				"get": map[string]any{
 					"operationId": "oauthProtectedResourceMetadata",

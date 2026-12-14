@@ -626,6 +626,71 @@ export class CloudSQLEdgeClient {
     return this.request("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/anonymize`, {});
   }
 
+  /** Read a tenant-isolated Redis / Valkey / Memorystore / ElastiCache key with automatic PII redaction. */
+  async kvGet(key: string): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/kv/get", { key }, { retryable: true });
+  }
+
+  /** Write a tenant-isolated Redis / Valkey key with optional TTL and dry-run preview. */
+  async kvSet(key: string, value: string, opts?: { ttlSeconds?: number; dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/kv/set", {
+      key,
+      value,
+      ...(opts?.ttlSeconds !== undefined ? { ttl_seconds: opts.ttlSeconds } : {}),
+      ...(opts?.dryRun ? { dry_run: true } : {}),
+    });
+  }
+
+  /** Delete a tenant-isolated Redis / Valkey key with optional dry-run preview. */
+  async kvDelete(key: string, opts?: { dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("DELETE", "/v1/kv/delete", { key, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** Bounded tenant-scoped Redis SCAN (never runs global KEYS *). */
+  async kvScan(pattern = "*", limit = 100): Promise<{ prefix: string; keys: string[]; count: number; truncated: boolean }> {
+    const qs = new URLSearchParams({ pattern, limit: String(limit) });
+    return this.request("GET", `/v1/kv/keys?${qs.toString()}`, undefined, { retryable: true });
+  }
+
+  /** Execute an allowlisted Redis/Valkey command with tenant prefix isolation. */
+  async kvCommand(command: string, args: string[], opts?: { dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/kv/command", { command, args, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** Query a governed Firestore / MongoDB / Cosmos collection with mandatory server-side tenant_id injection. */
+  async docFind(collection: string, filter?: Record<string, unknown>, opts?: { projection?: string[]; limit?: number }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/docs/find", {
+      collection,
+      ...(filter ? { filter } : {}),
+      ...(opts?.projection ? { projection: opts.projection } : {}),
+      ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+    }, { retryable: true });
+  }
+
+  /** Insert a tenant-stamped document into an allowlisted collection (supports dry-run preview). */
+  async docInsert(collection: string, document: Record<string, unknown>, opts?: { dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/docs/insert", { collection, document, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** Update matching tenant-scoped documents (blocks unfiltered updates and tenant_id mutation). */
+  async docUpdate(collection: string, filter: Record<string, unknown>, update: Record<string, unknown>, opts?: { dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/docs/update", { collection, filter, update, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** Delete matching tenant-scoped documents (blocks unfiltered collection wipes). */
+  async docDelete(collection: string, filter: Record<string, unknown>, opts?: { dryRun?: boolean }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/docs/delete", { collection, filter, ...(opts?.dryRun ? { dry_run: true } : {}) });
+  }
+
+  /** Execute a governed read-only ClickHouse / Multi-Cloud OLAP analytical query. */
+  async olapQuery<TRow = Record<string, unknown>>(sqlText: string, opts?: { params?: Record<string, string>; maxBytesToRead?: number }): Promise<QueryResult<TRow>> {
+    return this.request("POST", "/v1/olap/query", {
+      sql: sqlText,
+      ...(opts?.params ? { params: opts.params } : {}),
+      ...(opts?.maxBytesToRead !== undefined ? { max_bytes_to_read: opts.maxBytesToRead } : {}),
+    }, { retryable: true });
+  }
+
   /** Reject a pending mutation proposal. */
   async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
     return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});

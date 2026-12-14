@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	mssql "github.com/microsoft/go-mssqldb"
 )
 
@@ -31,8 +33,9 @@ func (d cloudSQLMSSQLDialer) DialContext(ctx context.Context, _, _ string) (net.
 }
 
 func openSQLServer(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	var dialer *cloudsqlconn.Dialer
-	if cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "") {
+	if !isMultiCloudHost && (cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "")) {
 		d, err := cloudsqlconn.NewDialer(ctx, cloudSQLDialerOptions(cfg)...)
 		if err != nil {
 			return nil, fmt.Errorf("create cloudsql sqlserver dialer: %w", err)
@@ -40,7 +43,7 @@ func openSQLServer(ctx context.Context, cfg config.DatabaseConfig) (Engine, erro
 		dialer = d
 	}
 
-	primary, err := buildSQLServerPool(cfg, cfg.DirectDSN, cfg.Instance, dialer)
+	primary, err := buildSQLServerPool(ctx, cfg, cfg.DirectDSN, cfg.Instance, dialer)
 	if err != nil {
 		if dialer != nil {
 			_ = dialer.Close()
@@ -50,7 +53,7 @@ func openSQLServer(ctx context.Context, cfg config.DatabaseConfig) (Engine, erro
 
 	var replica *sql.DB
 	if cfg.ReadReplicaDSN != "" || cfg.ReadReplicaInstance != "" {
-		replica, err = buildSQLServerPool(cfg, cfg.ReadReplicaDSN, cfg.ReadReplicaInstance, dialer)
+		replica, err = buildSQLServerPool(ctx, cfg, cfg.ReadReplicaDSN, cfg.ReadReplicaInstance, dialer)
 		if err != nil {
 			_ = primary.Close()
 			if dialer != nil {
@@ -68,27 +71,61 @@ func openSQLServer(ctx context.Context, cfg config.DatabaseConfig) (Engine, erro
 	}, nil
 }
 
-func buildSQLServerPool(cfg config.DatabaseConfig, directDSN, instance string, dialer *cloudsqlconn.Dialer) (*sql.DB, error) {
+func buildSQLServerPool(ctx context.Context, cfg config.DatabaseConfig, directDSN, instance string, dialer *cloudsqlconn.Dialer) (*sql.DB, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	dsn := directDSN
 	if dsn == "" {
+		port := cfg.Port
+		if port <= 0 {
+			port = 1433
+		}
+		host := "localhost"
+		encrypt := "disable" // Cloud SQL connector wraps connection in mTLS 1.3
+		if isMultiCloudHost {
+			host = cfg.Host
+			encrypt = "true"
+		}
 		u := &url.URL{
 			Scheme: "sqlserver",
-			User:   url.UserPassword(cfg.User, cfg.Password),
-			Host:   "localhost:1433",
+			Host:   fmt.Sprintf("%s:%d", host, port),
+		}
+		if !isMultiCloudHost || !cfg.IAMAuth {
+			u.User = url.UserPassword(cfg.User, cfg.Password)
 		}
 		q := u.Query()
 		q.Set("database", cfg.Database)
-		q.Set("encrypt", "disable") // Cloud SQL connector wraps connection in mTLS 1.3
+		q.Set("encrypt", encrypt)
 		u.RawQuery = q.Encode()
 		dsn = u.String()
 	}
 
-	connector, err := mssql.NewConnector(dsn)
+	var (
+		connector driver.Connector
+		err       error
+	)
+	if isMultiCloudHost && cfg.Provider == config.ProviderAzure && cfg.IAMAuth {
+		res := cfg.AzureResource
+		if res == "" {
+			res = multicloud.AzureSQLResource
+		}
+		provider := multicloud.NewAzureEntraTokenProvider(multicloud.AzureEntraConfig{
+			TenantID:     cfg.AzureTenantID,
+			ClientID:     cfg.AzureClientID,
+			ClientSecret: cfg.AzureClientSecret,
+			Resource:     res,
+		}, nil)
+		connector, err = mssql.NewAccessTokenConnector(dsn, func() (string, error) {
+			return provider.Token(ctx)
+		})
+	} else {
+		msConn, cErr := mssql.NewConnector(dsn)
+		if cErr == nil && directDSN == "" && !isMultiCloudHost && dialer != nil {
+			msConn.Dialer = cloudSQLMSSQLDialer{dialer: dialer, instance: instance}
+		}
+		connector, err = msConn, cErr
+	}
 	if err != nil {
 		return nil, err
-	}
-	if directDSN == "" && dialer != nil {
-		connector.Dialer = cloudSQLMSSQLDialer{dialer: dialer, instance: instance}
 	}
 
 	pool := sql.OpenDB(connector)

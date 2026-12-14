@@ -191,6 +191,29 @@ func maskString(colName, s string) string {
 	return strings.Repeat("*", len(s)-4) + s[len(s)-4:]
 }
 
+// ScrubText applies PII pattern scrubbing (and optional Cloud DLP de-identification) to arbitrary text
+// used across KV/Redis values, Document Store fields, and Agent Memory entries.
+func (r *Redactor) ScrubText(s string) (string, int) {
+	if r == nil || !r.cfg.Enabled || s == "" {
+		return s, 0
+	}
+	out := s
+	if r.cfg.ScrubPatterns {
+		out = scrubPIIPatterns(out)
+	}
+	if r.dlp != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if deid, err := r.dlp.DeidentifyText(ctx, out); err == nil && deid != "" {
+			out = deid
+		}
+	}
+	if out != s {
+		return out, 1
+	}
+	return s, 0
+}
+
 func scrubPIIPatterns(s string) string {
 	s = reJWT.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = reGCPKey.ReplaceAllString(s, "[REDACTED_GCP_KEY]")

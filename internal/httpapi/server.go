@@ -22,15 +22,18 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/cache"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/docstore"
 	"github.com/aBITnav/cloudsql-edge/internal/finops"
 	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/graphql"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/kv"
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
 	"github.com/aBITnav/cloudsql-edge/internal/memory"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/migrate"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/olap"
 	"github.com/aBITnav/cloudsql-edge/internal/realtime"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
@@ -73,6 +76,9 @@ type Server struct {
 	migrator     *migrate.Runner
 	bqFed        *gcp.BigQueryFederatedClient
 	finops       *finops.Tracker
+	kvEngine     *kv.Engine
+	docEngine    *docstore.Engine
+	olapEngine   *olap.Engine
 	restEntities map[string]config.RESTEntityConfig
 	vecCols      map[string]config.VectorCollectionConfig
 	metrics      *observability.Registry
@@ -141,9 +147,13 @@ func NewServerWithRouter(
 	migrator := migrate.NewRunner(cfg.Migrations, nil)
 	bqFed := gcp.NewBigQueryFederatedClient(cfg.BigQuery, "", nil)
 	finopsTracker := finops.NewTracker(cfg.FinOps)
+	kvEng := kv.NewEngine(cfg.KV, redactor)
+	docEng := docstore.NewEngine(cfg.DocStore, redactor, nil)
+	olapEng := olap.NewEngine(cfg.OLAP, nil)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)
 	mcpSrv.SetPlanMonitor(planMonitor)
 	mcpSrv.SetV3Services(memStore, bqFed, finopsTracker)
+	mcpSrv.SetV4Engines(kvEng, docEng, olapEng)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
@@ -184,6 +194,9 @@ func NewServerWithRouter(
 		migrator:     migrator,
 		bqFed:        bqFed,
 		finops:       finopsTracker,
+		kvEngine:     kvEng,
+		docEngine:    docEng,
+		olapEngine:   olapEng,
 		restEntities: restEntities,
 		vecCols:      vecCols,
 		metrics:      metrics,
@@ -348,6 +361,25 @@ func (s *Server) registerRoutes() {
 		s.mux.Handle("GET /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryRead, s.handleRESTItem))
 		s.mux.Handle("PATCH /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleRESTItem))
 		s.mux.Handle("DELETE /v1/rest/{entity}/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleRESTItem))
+	}
+
+	// Governed Polyglot Engines: Redis/Valkey KV, Document Store (Firestore/Mongo/Cosmos), & ClickHouse OLAP
+	if s.cfg.KV.Enabled {
+		s.mux.Handle("POST /v1/kv/get", s.requireAuth(auth.ScopeQueryRead, s.handleKVGet))
+		s.mux.Handle("POST /v1/kv/set", s.requireAuth(auth.ScopeQueryWrite, s.handleKVSet))
+		s.mux.Handle("DELETE /v1/kv/delete", s.requireAuth(auth.ScopeQueryWrite, s.handleKVDelete))
+		s.mux.Handle("GET /v1/kv/keys", s.requireAuth(auth.ScopeQueryRead, s.handleKVScan))
+		s.mux.Handle("POST /v1/kv/command", s.requireAuth(auth.ScopeQueryRead, s.handleKVCommand))
+	}
+	if s.cfg.DocStore.Enabled {
+		s.mux.Handle("GET /v1/docs/collections", s.requireAuth(auth.ScopeQueryRead, s.handleDocCollections))
+		s.mux.Handle("POST /v1/docs/find", s.requireAuth(auth.ScopeQueryRead, s.handleDocFind))
+		s.mux.Handle("POST /v1/docs/insert", s.requireAuth(auth.ScopeQueryWrite, s.handleDocInsert))
+		s.mux.Handle("POST /v1/docs/update", s.requireAuth(auth.ScopeQueryWrite, s.handleDocUpdate))
+		s.mux.Handle("POST /v1/docs/delete", s.requireAuth(auth.ScopeQueryWrite, s.handleDocDelete))
+	}
+	if s.cfg.OLAP.Enabled {
+		s.mux.Handle("POST /v1/olap/query", s.requireAuth(auth.ScopeQueryRead, s.handleOLAPQuery))
 	}
 
 	// Authenticated WebSocket wire tunnel
@@ -908,6 +940,11 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		"iap_auth":              s.cfg.Auth.IAP.Enabled,
 		"secret_rotation":       s.cfg.Auth.SecretRotation.Enabled,
 		"replica_pool_nodes":    len(s.router.ReplicaPoolStatus("default")),
+		"cloud_provider":        s.cfg.Database.Provider,
+		"jwks_providers":        len(s.cfg.Auth.JWKSProviders),
+		"kv_engine":             s.cfg.KV.Enabled,
+		"docstore_engine":       s.cfg.DocStore.Enabled,
+		"olap_engine":           s.cfg.OLAP.Enabled,
 		"cloud_tasks":           s.cfg.CloudTasks.Enabled,
 		"migrations_guard":      s.cfg.Migrations.Enabled,
 		"bigquery_federated":    s.cfg.BigQuery.Enabled,

@@ -13,6 +13,7 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,8 +26,9 @@ type postgresEngine struct {
 }
 
 func openPostgres(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	var dialer *cloudsqlconn.Dialer
-	if cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "") {
+	if !isMultiCloudHost && (cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "")) {
 		d, err := cloudsqlconn.NewDialer(ctx, cloudSQLDialerOptions(cfg)...)
 		if err != nil {
 			return nil, fmt.Errorf("create cloudsql postgres dialer: %w", err)
@@ -63,16 +65,28 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig) (Engine, error
 }
 
 func buildPGPool(ctx context.Context, cfg config.DatabaseConfig, directDSN, instance string, dialer *cloudsqlconn.Dialer) (*pgxpool.Pool, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	dsn := directDSN
 	if dsn == "" {
 		sslMode := cfg.SSLMode
 		if sslMode == "" {
-			sslMode = "disable"
+			if isMultiCloudHost {
+				sslMode = "require"
+			} else {
+				sslMode = "disable"
+			}
 		}
 		parts := []string{
 			fmt.Sprintf("user=%s", pgQuoteConnVal(cfg.User)),
 			fmt.Sprintf("dbname=%s", pgQuoteConnVal(cfg.Database)),
 			fmt.Sprintf("sslmode=%s", sslMode),
+		}
+		if isMultiCloudHost {
+			port := cfg.Port
+			if port <= 0 {
+				port = 5432
+			}
+			parts = append(parts, fmt.Sprintf("host=%s", pgQuoteConnVal(cfg.Host)), fmt.Sprintf("port=%d", port))
 		}
 		if !cfg.IAMAuth && cfg.Password != "" {
 			parts = append(parts, fmt.Sprintf("password=%s", pgQuoteConnVal(cfg.Password)))
@@ -83,6 +97,52 @@ func buildPGPool(ctx context.Context, cfg config.DatabaseConfig, directDSN, inst
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres config: %w", err)
+	}
+	// Multi-cloud passwordless IAM token injection via BeforeConnect (AWS RDS SigV4 or Azure Entra ID).
+	if isMultiCloudHost && cfg.IAMAuth {
+		switch cfg.Provider {
+		case config.ProviderAWS:
+			port := cfg.Port
+			if port <= 0 {
+				port = 5432
+			}
+			explicit := multicloud.AWSCredentials{
+				AccessKeyID:     cfg.AWSAccessKeyID,
+				SecretAccessKey: cfg.AWSSecretAccessKey,
+				SessionToken:    cfg.AWSSessionToken,
+			}
+			poolCfg.BeforeConnect = func(cctx context.Context, cc *pgx.ConnConfig) error {
+				creds, err := multicloud.ResolveAWSCredentials(cctx, explicit, nil)
+				if err != nil {
+					return err
+				}
+				tok, err := multicloud.BuildAWSRDSIAMToken(cfg.Host, port, cfg.AWSRegion, cfg.User, creds, time.Now().UTC())
+				if err != nil {
+					return err
+				}
+				cc.Password = tok
+				return nil
+			}
+		case config.ProviderAzure:
+			res := cfg.AzureResource
+			if res == "" {
+				res = multicloud.AzureOSSRDBMSResource
+			}
+			provider := multicloud.NewAzureEntraTokenProvider(multicloud.AzureEntraConfig{
+				TenantID:     cfg.AzureTenantID,
+				ClientID:     cfg.AzureClientID,
+				ClientSecret: cfg.AzureClientSecret,
+				Resource:     res,
+			}, nil)
+			poolCfg.BeforeConnect = func(cctx context.Context, cc *pgx.ConnConfig) error {
+				tok, err := provider.Token(cctx)
+				if err != nil {
+					return err
+				}
+				cc.Password = tok
+				return nil
+			}
+		}
 	}
 	// Configure pool-safe QueryExecMode to prevent PgBouncer/Managed Pooler prepared-statement collisions.
 	switch cfg.QueryExecMode {

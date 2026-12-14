@@ -1,6 +1,6 @@
 # cloudsql-edge
 
-**Enterprise Serverless HTTP Data API, Auto-REST & GraphQL, Google A2A Data Agent, Agent Memory Bank & ADK Sessions, Postgres CDC + Eventarc, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
+**Multi-Cloud (Google Cloud SQL, AWS RDS/Aurora, Azure SQL/Postgres) & Polyglot (SQL, Redis/Valkey, Firestore/MongoDB, ClickHouse, BigQuery) Serverless Data API, MCP 2026 & A2A Control Plane, and Zero-CLI Importable Google ADK Library.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
@@ -56,7 +56,38 @@ flowchart TD
 
 ---
 
-## Feature Matrix (v0.1 – v3.0 GCP-Native & Agentic Platform)
+## Feature Matrix (v0.1 – v4.0 Multi-Cloud, Polyglot & Importable ADK Platform)
+
+### What's New in v4.0 (Multi-Cloud AWS/Azure, Polyglot Redis/DocStore/OLAP & Zero-CLI Importable ADK)
+- **Zero-CLI Importable Google ADK Library (Python, Go & TypeScript — NO CLI process needed!):**
+  - **Python (`import cloudsql_edge`):** `CloudSQLEdge.embedded(...)` runs SQL guardrails, RLS tenant isolation, conditional PII/DDM, `SAVEPOINT` dry-runs, 2-phase approvals, Redis/Valkey KV, Document Store, ClickHouse OLAP, Agent Memory Bank, ADK Sessions, and FinOps **100% in-process** (with SQLite, DB-API 2.0 `psycopg`/`pymysql`, or live RESP2 Redis sockets!). Drop `CloudSQLEdgeToolset(edge)` or `create_data_agent(edge)` straight into Google ADK `LlmAgent` (auto-reads `ToolContext.state["tenant_id"]`) — or switch 1 line to `CloudSQLEdge.remote(url, token=...)`.
+  - **Go (`import "github.com/aBITnav/cloudsql-edge/pkg/edge"` & `pkg/adk`):** Embed `edge.Open(ctx, opts)` + `adk.NewToolset(gw)` directly inside any Go app or Google ADK for Go agent without spawning a CLI binary.
+  - **TypeScript (`@cloudsql/adk` + `@cloudsql/edge`):** `createCloudSQLToolset(client)` exposes all SQL, KV, DocStore, OLAP, Memory, and FinOps tools cleanly for TS ADK / Gemini SDK / Genkit agents.
+- **Native Multi-Cloud Support (GCP + AWS + Azure):**
+  - **AWS:** Pure-Go & pure-Python **AWS RDS/Aurora IAM SigV4** 15-min passwordless token signing (`BeforeConnect`), **AWS Cognito & ALB (`X-Amzn-Oidc-Data`) JWKS** verification, **AWS Secrets Manager** zero-downtime key rotation, and **AWS RDS Snapshot** pre-migration backup verification.
+  - **Azure:** Pure-Go & pure-Python **Azure Entra ID / Managed Identity** token providers for Azure PostgreSQL/MySQL Flexible Server & Azure SQL (`NewAccessTokenConnector`), **Azure Entra ID RS256 JWKS** (`tid` → `tenant_id` RLS), **Azure Key Vault** rotation, and **Azure Flexible Server** backup verification.
+- **Polyglot Governed Non-SQL Engines:**
+  - **Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache (`/v1/kv/*`, `cloudsql_kv_*`):** Mandatory `tenant:<id>:*` prefix isolation, dangerous-command blocking (`FLUSHALL`, `KEYS`, `CONFIG`, `EVAL`, `SHUTDOWN`), bounded `SCAN`, dry-run preview, PII scrubbing, and real RESP2 TCP/TLS + mock backends.
+  - **Governed Document Store — Firestore / MongoDB Data API / Cosmos DB (`/v1/docs/*`, `cloudsql_doc_*`):** Mandatory server-side `tenant_id` filter overwrite, NoSQL injection blocker (`$where`, `$function`, `$accumulator`, top-level `$or`), collection allowlist, PII redaction, and dry-run mutations.
+  - **Governed ClickHouse / Multi-Cloud OLAP (`/v1/olap/query`, `cloudsql_olap_query`):** Read-only SQL validation, verified `param_tenant_id` injection, `max_bytes_to_read` cost caps, and FinOps attribution.
+
+#### Quick Start: Importable ADK Mode (Zero CLI, Zero Server!)
+```python
+from cloudsql_edge import CloudSQLEdge, CloudSQLEdgeToolset, create_data_agent
+
+# 1. Run completely in-process (zero CLI binary, zero sidecar!)
+edge = CloudSQLEdge.embedded(
+    engine="sqlite",            # or any DB-API connect_fn (Cloud SQL / AWS RDS SigV4 / Azure Entra ID)
+    dsn=":memory:",
+    default_tenant="acme",
+    pii_columns={"email": "mask", "ssn": "deny"},
+    require_approval_writes=True,
+)
+
+# 2. Drop directly into Google ADK LlmAgent (or use create_data_agent)
+agent = create_data_agent(edge, model="gemini-2.5-flash", name="enterprise_data_agent")
+# Or pass CloudSQLEdgeToolset(edge) into your own google.adk.agents.LlmAgent(tools=[...])!
+```
 
 ### What's New in v3.0 (Google Cloud Agentic & Enterprise Infrastructure)
 - **Native Google Agent2Agent (`A2A`) Protocol (`GET /.well-known/agent.json`, `POST /a2a`):** Exposes `cloudsql-edge` as a governed A2A specialist data agent (`tasks/send`, SSE `tasks/sendSubscribe`, `tasks/get`, `tasks/cancel`) delegable directly from Google ADK `RemoteA2aAgent` & Vertex AI Agent Engine.

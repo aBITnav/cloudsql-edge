@@ -8,8 +8,9 @@ RUN go mod download
 
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
+COPY pkg/ ./pkg/
 
-ARG VERSION=3.0.0
+ARG VERSION=4.0.0
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
 

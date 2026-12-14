@@ -4,6 +4,12 @@ This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready
 
 ## Repository Map
 
+- `pkg/edge/` & `pkg/adk/` — **Zero-CLI Importable Go Library & Go ADK Toolset** (`edge.Open`, `edge.OpenEmbeddedMock`, `adk.NewToolset`, `adk.Tool.Execute`) for embedding SQL, Redis/KV, DocStore, OLAP, Memory & FinOps directly in Go apps & agents without spawning a CLI binary.
+- `internal/multicloud/` — Pure-Go AWS RDS/Aurora IAM SigV4 token signer (`aws_rds.go`), Azure Entra ID / Managed Identity DB token provider (`azure_entra.go`), and AWS Secrets Manager / Azure Key Vault zero-downtime key rotation (`secrets.go`).
+- `internal/auth/jwks.go` — Generic multi-cloud RS256/ES256 OIDC JWKS verifier for AWS Cognito, AWS ALB (`X-Amzn-Oidc-Data`), Azure Entra ID (`tid` → `tenant_id`), Auth0, Okta, and GitHub Actions.
+- `internal/kv/` — Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache engine (RESP2 TCP/TLS + mock) with mandatory `tenant:<id>:*` prefix isolation, blocked dangerous commands (`FLUSHALL`/`KEYS`/`CONFIG`/`EVAL`), bounded `SCAN`, dry-run, and PII scrubbing.
+- `internal/docstore/` — Governed Document Store engine (Firestore REST v1, MongoDB Data API HTTP, Cosmos, Mock) with mandatory server-side `tenant_id` overwrite, NoSQL injection blocker (`$where`/`$function`/`$or`), collection allowlist, and PII redaction.
+- `internal/olap/` — Governed ClickHouse HTTP / Multi-Cloud OLAP SQL engine with read-only validation, `param_tenant_id` injection, and byte/row caps.
 - `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve --pg-wire-listen` + `SIGHUP` hot-reload, `token mint --aud --attr --allowed-db`, `token verify`, `codegen --from-live --lang ts|drizzle|python|openapi`, `init`, `gate --baseline`, `eval --suite`, `migrate --verify-backup`, `seed`, `validate-config`, `version`).
 - `internal/a2a/` — Native Google Agent2Agent (`A2A`) protocol specialist data agent (`GET /.well-known/agent.json`, `POST /a2a` with `tasks/send` and SSE `tasks/sendSubscribe`).
 - `internal/memory/` — Tenant-isolated Working/Episodic/Semantic Agent Memory Bank (time-decay hybrid retrieval + PII/prompt-injection poisoning scrub) & ADK Session persistence.
@@ -47,8 +53,8 @@ This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready
 - `internal/httpapi/` — HTTP server, Auto-REST CRUD (`restcrud.go`), v1.0 platform handlers (`v10_handlers.go`), OpenAPI 3.1, and live `/llms.txt`.
 - `internal/mcp/` — Streamable HTTP MCP JSON-RPC 2.0 server (`POST /mcp`).
 - `internal/studio/` — Embedded dev-only browser UI (`GET /studio`, strictly disabled in `production`).
-- `packages/edge`, `packages/pg-ws`, `packages/drizzle`, `packages/prisma-adapter`, `packages/ai-sdk` — Zero-Node-dependency WinterCG TypeScript SDKs.
-- `sdk/python/` — Zero-dependency Python 3.10+ client & Google ADK / LangGraph / OpenAI toolset loaders.
+- `packages/edge`, `packages/adk`, `packages/pg-ws`, `packages/drizzle`, `packages/prisma-adapter`, `packages/ai-sdk` — Zero-Node-dependency WinterCG TypeScript SDKs & `@cloudsql/adk` Toolset.
+- `sdk/python/` — Zero-dependency Python 3.10+ importable ADK library (`CloudSQLEdge.embedded(...)`, `CloudSQLEdgeToolset`, `CloudSQLEdgePlugin`, `create_data_agent`, pure-Python AWS RDS SigV4 + Azure Entra ID token generators, in-process SQL/KV/DocStore/OLAP runtime, and `CloudSQLEdgeClient`).
 - `action.yml` — Composite GitHub Action for PR SQL Regression Gating.
 
 ## Build, Test & Local Verification Commands

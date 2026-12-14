@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 )
@@ -23,8 +24,9 @@ type mysqlEngine struct {
 }
 
 func openMySQL(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	var dialer *cloudsqlconn.Dialer
-	if cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "") {
+	if !isMultiCloudHost && (cfg.DirectDSN == "" || (cfg.ReadReplicaInstance != "" && cfg.ReadReplicaDSN == "")) {
 		d, err := cloudsqlconn.NewDialer(ctx, cloudSQLDialerOptions(cfg)...)
 		if err != nil {
 			return nil, fmt.Errorf("create cloudsql mysql dialer: %w", err)
@@ -32,7 +34,7 @@ func openMySQL(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
 		dialer = d
 	}
 
-	primary, err := buildMySQLPool(cfg, cfg.DirectDSN, cfg.Instance, dialer)
+	primary, err := buildMySQLPool(ctx, cfg, cfg.DirectDSN, cfg.Instance, dialer)
 	if err != nil {
 		if dialer != nil {
 			_ = dialer.Close()
@@ -42,7 +44,7 @@ func openMySQL(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
 
 	var replica *sql.DB
 	if cfg.ReadReplicaDSN != "" || cfg.ReadReplicaInstance != "" {
-		replica, err = buildMySQLPool(cfg, cfg.ReadReplicaDSN, cfg.ReadReplicaInstance, dialer)
+		replica, err = buildMySQLPool(ctx, cfg, cfg.ReadReplicaDSN, cfg.ReadReplicaInstance, dialer)
 		if err != nil {
 			_ = primary.Close()
 			if dialer != nil {
@@ -60,9 +62,60 @@ func openMySQL(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
 	}, nil
 }
 
-func buildMySQLPool(cfg config.DatabaseConfig, directDSN, instance string, dialer *cloudsqlconn.Dialer) (*sql.DB, error) {
+func buildMySQLPool(ctx context.Context, cfg config.DatabaseConfig, directDSN, instance string, dialer *cloudsqlconn.Dialer) (*sql.DB, error) {
+	isMultiCloudHost := (cfg.Provider == config.ProviderAWS || cfg.Provider == config.ProviderAzure) && cfg.Host != ""
 	dsn := directDSN
-	if dsn == "" {
+	if dsn == "" && isMultiCloudHost {
+		port := cfg.Port
+		if port <= 0 {
+			port = 3306
+		}
+		mc := mysql.NewConfig()
+		mc.User = cfg.User
+		mc.Net = "tcp"
+		mc.Addr = fmt.Sprintf("%s:%d", cfg.Host, port)
+		mc.DBName = cfg.Database
+		mc.ParseTime = true
+		mc.MultiStatements = false
+		mc.TLSConfig = "true"
+		if cfg.IAMAuth {
+			mc.AllowCleartextPasswords = true
+			if cfg.Provider == config.ProviderAWS {
+				creds, err := multicloud.ResolveAWSCredentials(ctx, multicloud.AWSCredentials{
+					AccessKeyID:     cfg.AWSAccessKeyID,
+					SecretAccessKey: cfg.AWSSecretAccessKey,
+					SessionToken:    cfg.AWSSessionToken,
+				}, nil)
+				if err != nil {
+					return nil, err
+				}
+				tok, err := multicloud.BuildAWSRDSIAMToken(cfg.Host, port, cfg.AWSRegion, cfg.User, creds, time.Now().UTC())
+				if err != nil {
+					return nil, err
+				}
+				mc.Passwd = tok
+			} else if cfg.Provider == config.ProviderAzure {
+				res := cfg.AzureResource
+				if res == "" {
+					res = multicloud.AzureOSSRDBMSResource
+				}
+				p := multicloud.NewAzureEntraTokenProvider(multicloud.AzureEntraConfig{
+					TenantID:     cfg.AzureTenantID,
+					ClientID:     cfg.AzureClientID,
+					ClientSecret: cfg.AzureClientSecret,
+					Resource:     res,
+				}, nil)
+				tok, err := p.Token(ctx)
+				if err != nil {
+					return nil, err
+				}
+				mc.Passwd = tok
+			}
+		} else {
+			mc.Passwd = cfg.Password
+		}
+		dsn = mc.FormatDSN()
+	} else if dsn == "" {
 		netName := "cloudsql-edge-" + uuid.NewString()
 		inst := instance
 		mysql.RegisterDialContext(netName, func(ctx context.Context, _ string) (net.Conn, error) {

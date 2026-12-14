@@ -2,6 +2,20 @@
 
 All notable changes to `cloudsql-edge` are documented in this file.
 
+## [4.0.0] — Multi-Cloud (AWS/Azure), Polyglot Engines (Redis/DocStore/OLAP) & Zero-CLI Importable ADK
+
+### Added
+- **Zero-CLI Importable Google ADK Library (Python, Go & TypeScript):**
+  - Python `CloudSQLEdge.embedded(...)` (`EmbeddedEdgeRuntime`), `CloudSQLEdgeToolset` (Google ADK `BaseToolset` + `ToolContext.state` extraction), `CloudSQLEdgePlugin`, `create_data_agent`, and pure-Python `generate_aws_rds_iam_token` + `fetch_azure_entra_db_token`.
+  - Go importable `pkg/edge` (`edge.Open`, `edge.OpenEmbeddedMock`) and `pkg/adk` (`adk.NewToolset`) — embed the entire control plane in Go without running a CLI binary.
+  - TypeScript `@cloudsql/adk` (`CloudSQLEdgeToolset`, `createCloudSQLToolset`) and v4.0 polyglot methods on `@cloudsql/edge`.
+- **Native Multi-Cloud Provider Support (GCP + AWS + Azure):**
+  - Pure-Go AWS RDS/Aurora IAM SigV4 token signer (`BeforeConnect`), Azure Entra ID / Managed Identity DB token provider (`postgres`, `mysql`, `sqlserver` `NewAccessTokenConnector`), AWS Cognito / ALB (`X-Amzn-Oidc-Data`) & Azure Entra ID RS256/ES256 JWKS auth (`internal/auth/jwks.go`), AWS Secrets Manager & Azure Key Vault rotation (`internal/multicloud/secrets.go`), and AWS RDS Snapshot + Azure Flexible Server backup verifiers (`internal/migrate/multicloud_backup.go`).
+- **Governed Polyglot Data Plane:**
+  - **Redis / Valkey / Memorystore / ElastiCache / Azure Cache (`internal/kv`, `/v1/kv/*`, `cloudsql_kv_*`):** Mandatory `tenant:<id>:*` prefix isolation, blocked dangerous commands (`FLUSHALL`, `KEYS`, `CONFIG`, `EVAL`), bounded `SCAN`, dry-run preview, PII scrubbing, and RESP2 TCP/TLS + mock backends.
+  - **Document Store — Firestore / MongoDB Data API / Cosmos DB (`internal/docstore`, `/v1/docs/*`, `cloudsql_doc_*`):** Mandatory server-side `tenant_id` overwrite, NoSQL injection blocker (`$where`, `$function`, top-level `$or`), collection allowlist, PII redaction, and dry-run mutations.
+  - **ClickHouse / Multi-Cloud OLAP (`internal/olap`, `/v1/olap/query`, `cloudsql_olap_query`):** Read-only SQL validation, verified `param_tenant_id` injection, byte/row caps, and FinOps attribution.
+
 ## [3.0.0] — Google Cloud Agentic & Enterprise Infrastructure Platform
 
 ### Added
