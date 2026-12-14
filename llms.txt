@@ -29,6 +29,10 @@
 - `POST /v1/kv/{get,set,command}`, `DELETE /v1/kv/delete`, `GET /v1/kv/keys` — Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache
 - `GET /v1/docs/collections`, `POST /v1/docs/{find,insert,update,delete}` — Governed Firestore / MongoDB / Cosmos Document Store
 - `POST /v1/olap/query` — Governed read-only ClickHouse / Multi-Cloud OLAP analytics
+- `GET /v1/schema/rls-audit`, `GET /v1/schema/drift`, `POST /v1/schema/drift/baseline` — RLS Posture Audit & Schema Drift Guard
+- `GET /v1/security/tripwire`, `POST /v1/security/tripwire/unblock` — Behavioral Anomaly & Exfiltration Agent Firewall
+- `POST /v1/tokens/jit`, `GET /v1/tokens/jit`, `DELETE /v1/tokens/jit/{jti}` — Zero-Trust Ephemeral Single-Use Break-Glass Tokens
+- `POST /v1/polyglot/join`, `POST /v1/results/summarize` — Cross-Engine SQL+KV+DocStore Enrichment Join & Adaptive Vega-Lite/Mermaid Summarizer
 - `GET /.well-known/oauth-protected-resource` — MCP 2026 RFC 9728 OAuth 2.1 metadata
 - `GET /v1/plans/regressions` — EXPLAIN baseline plan drift & regression alerts
 - `GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback` — ChatOps & MCP Elicitation approvals

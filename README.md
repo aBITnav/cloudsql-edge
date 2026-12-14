@@ -70,6 +70,12 @@ flowchart TD
   - **Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache (`/v1/kv/*`, `cloudsql_kv_*`):** Mandatory `tenant:<id>:*` prefix isolation, dangerous-command blocking (`FLUSHALL`, `KEYS`, `CONFIG`, `EVAL`, `SHUTDOWN`), bounded `SCAN`, dry-run preview, PII scrubbing, and real RESP2 TCP/TLS + mock backends.
   - **Governed Document Store — Firestore / MongoDB Data API / Cosmos DB (`/v1/docs/*`, `cloudsql_doc_*`):** Mandatory server-side `tenant_id` filter overwrite, NoSQL injection blocker (`$where`, `$function`, `$accumulator`, top-level `$or`), collection allowlist, PII redaction, and dry-run mutations.
   - **Governed ClickHouse / Multi-Cloud OLAP (`/v1/olap/query`, `cloudsql_olap_query`):** Read-only SQL validation, verified `param_tenant_id` injection, `max_bytes_to_read` cost caps, and FinOps attribution.
+- **Enterprise Security & Agentic Intelligence (New!):**
+  - **RLS Posture Audit & Schema Drift Guard (`cloudsql-edge rls-audit`, `GET /v1/schema/rls-audit`, `GET /v1/schema/drift`):** Inspects Postgres `pg_class`/`pg_policies` to catch multi-tenant tables missing `ENABLE`/`FORCE ROW LEVEL SECURITY` with instant remediation DDL and golden baseline drift tracking.
+  - **Behavioral Anomaly & Exfiltration Tripwire (`guardrails.tripwire`, `GET /v1/security/tripwire`):** Automatically quarantines (`403 AGENT_QUARANTINED`) or downgrades to `read_only` any agent tripping guardrail denial, PII-scraping, or row-extraction spikes.
+  - **Zero-Trust Ephemeral JIT Break-Glass Tokens (`POST /v1/tokens/jit`):** Mints short-lived, ticket-bound (`ticket_id`), atomically single-use (`max_uses: 1`) or revocable JWTs (`401 TOKEN_EXHAUSTED_OR_REVOKED`).
+  - **Cross-Engine Polyglot Enrichment Join (`POST /v1/polyglot/join`, `cloudsql_polyglot_join`):** Joins Cloud SQL/RDS rows with Redis/Valkey KV keys and Firestore/MongoDB documents in a single tenant-isolated, PII-redacted call.
+  - **Adaptive Summarizer + Vega-Lite/Mermaid Charts (`POST /v1/results/summarize`) & Self-Healing ADK SQL Loop (`safe_query` / `adk.Toolset.SafeQuery`):** Auto-fixes trailing `;`, dialect placeholders, and missing `LIMIT`, suggests schema column typos, and emits deterministic Vega-Lite v5 + Mermaid `xychart-beta` chart specs.
 
 #### Quick Start: Importable ADK Mode (Zero CLI, Zero Server!)
 ```python

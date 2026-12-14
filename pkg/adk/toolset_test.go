@@ -67,4 +67,16 @@ func TestZeroCLIGoADKToolsetEmbedded(t *testing.T) {
 	if len(decls) != len(tools) {
 		t.Fatalf("expected %d declarations, got %d", len(tools), len(decls))
 	}
+
+	// Self-healing SafeQuery auto-fixes trailing ';', '?' -> '$1', appends LIMIT 100 & builds chart summary!
+	sq, err := ts.SafeQuery(ctx, caller, "SELECT id, email FROM users WHERE active = ?;", []any{true})
+	if err != nil || !sq.Repaired || !strings.Contains(sq.ExecutedSQL, "$1") || !strings.Contains(sq.ExecutedSQL, "LIMIT 100") {
+		t.Fatalf("SafeQuery self-healing failed: %+v err=%v", sq, err)
+	}
+
+	// RLS Posture Audit & Polyglot Join directly via embedded Go library
+	rlsRep, err := gw.RLSAudit(ctx)
+	if err != nil || rlsRep.TenantTables == 0 {
+		t.Fatalf("embedded RLSAudit failed: %+v err=%v", rlsRep, err)
+	}
 }

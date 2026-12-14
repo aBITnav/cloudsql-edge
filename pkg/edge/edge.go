@@ -29,6 +29,8 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
 	"github.com/aBITnav/cloudsql-edge/internal/memory"
 	"github.com/aBITnav/cloudsql-edge/internal/olap"
+	"github.com/aBITnav/cloudsql-edge/internal/polyglot"
+	"github.com/aBITnav/cloudsql-edge/internal/schema"
 )
 
 // Options configures an embedded in-process cloudsql-edge Gateway (no CLI required).
@@ -392,6 +394,29 @@ func (g *Gateway) MemorySearch(ctx context.Context, caller Caller, query string,
 func (g *Gateway) FinOpsReport(groupBy string) []finops.AttributionBucket {
 	return g.srv.FinOps().Report(groupBy)
 }
+
+// RLSAudit inspects live multi-tenant tables for missing Row-Level Security policies.
+func (g *Gateway) RLSAudit(ctx context.Context) (*schema.RLSAuditReport, error) {
+	return schema.AuditRLSPosture(ctx, g.engine)
+}
+
+// DetectSchemaDrift compares current live schema & RLS posture against the stored golden baseline.
+func (g *Gateway) DetectSchemaDrift(ctx context.Context) (*schema.DriftReport, error) {
+	return g.srv.DriftDetector().Detect(ctx, g.engine)
+}
+
+// PolyglotJoin executes a governed read-only SQL query enriched with Redis/KV and/or DocStore lookups in one call.
+func (g *Gateway) PolyglotJoin(ctx context.Context, caller Caller, req polyglot.JoinRequest) (*polyglot.JoinResult, error) {
+	return g.srv.PolyglotJoiner().Execute(ctx, caller.toPrincipal(), req)
+}
+
+// SummarizeRows builds deterministic statistical summaries plus Vega-Lite v5 and Mermaid chart specs.
+func (g *Gateway) SummarizeRows(rows []map[string]any, sampleSize int) *schema.AdaptiveSummary {
+	return schema.SummarizeRows(rows, sampleSize)
+}
+
+// Dialect returns the active SQL dialect of the embedded gateway.
+func (g *Gateway) Dialect() config.EngineKind { return g.engine.Dialect() }
 
 // ListToolsDirect / CallToolDirect power pkg/adk without HTTP or CLI overhead.
 func (g *Gateway) ListToolsDirect() []mcp.ToolDescriptor {

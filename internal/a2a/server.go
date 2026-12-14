@@ -15,8 +15,11 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/docstore"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/kv"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
+	"github.com/aBITnav/cloudsql-edge/internal/olap"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
 	"github.com/aBITnav/cloudsql-edge/internal/vector"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
@@ -70,6 +73,9 @@ type Server struct {
 	metricsCat *metricslayer.Catalog
 	embedder   vector.Embedder
 	redactor   *guardrails.Redactor
+	kvEngine   *kv.Engine
+	docEngine  *docstore.Engine
+	olapEngine *olap.Engine
 	vecCols    map[string]config.VectorCollectionConfig
 
 	mu    sync.RWMutex
@@ -99,6 +105,13 @@ func NewServer(
 		vecCols:    vecCols,
 		tasks:      make(map[string]*Task),
 	}
+}
+
+// SetV4Engines attaches governed Redis/KV, Document Store, and ClickHouse OLAP engines for A2A polyglot skills.
+func (s *Server) SetV4Engines(kvEng *kv.Engine, docEng *docstore.Engine, olapEng *olap.Engine) {
+	s.kvEngine = kvEng
+	s.docEngine = docEng
+	s.olapEngine = olapEng
 }
 
 // AgentCard returns the standard Google A2A Agent Card for GET /.well-known/agent.json.
@@ -166,6 +179,24 @@ func (s *Server) AgentCard(baseURL string) map[string]any {
 				"name":        "Safe Migration & SQL Linter",
 				"description": "Statically lint SQL migrations for lock hazards and unfiltered writes.",
 				"tags":        []string{"migrations", "lint", "safety"},
+			},
+			{
+				"id":          "kv_inspector",
+				"name":        "Tenant-Scoped Redis/Valkey KV Inspector",
+				"description": "Read or scan tenant-prefixed Redis/Valkey keys with automatic PII scrubbing.",
+				"tags":        []string{"redis", "valkey", "kv", "cache"},
+			},
+			{
+				"id":          "docstore_researcher",
+				"name":        "Governed Document Store Researcher",
+				"description": "Query Firestore/MongoDB/Cosmos collections with mandatory server-side tenant filtering.",
+				"tags":        []string{"firestore", "mongodb", "cosmos", "nosql"},
+			},
+			{
+				"id":          "olap_analyst",
+				"name":        "ClickHouse / OLAP Analytics Specialist",
+				"description": "Execute read-only analytical OLAP SQL queries with verified tenant binding.",
+				"tags":        []string{"clickhouse", "olap", "analytics"},
 			},
 		},
 	}
@@ -446,6 +477,71 @@ func (s *Server) runSkill(
 			Parts:     []Part{{Type: "data", Data: map[string]any{"findings": findings, "slow_queries": slow}}},
 		}, fmt.Sprintf("Collected %d health advisor finding(s) and %d slow query digest(s).", len(findings), len(slow)), nil
 
+	case "kv_inspector":
+		if s.kvEngine == nil || !s.kvEngine.Enabled() {
+			return Artifact{}, "", fmt.Errorf("kv engine is not enabled")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		if key, ok := dataInput["key"].(string); ok && key != "" {
+			res, err := s.kvEngine.Get(ctx, tenant, key)
+			if err != nil {
+				return Artifact{}, "", err
+			}
+			return Artifact{
+				Name: "kv_value", Index: 0, LastChunk: true,
+				Parts: []Part{{Type: "data", Data: map[string]any{"key": res.Key, "value": res.Value}}},
+			}, fmt.Sprintf("Read tenant-scoped KV key %q.", res.Key), nil
+		}
+		pat, _ := dataInput["pattern"].(string)
+		scan, err := s.kvEngine.Scan(ctx, tenant, pat, 25)
+		if err != nil {
+			return Artifact{}, "", err
+		}
+		return Artifact{
+			Name: "kv_keys", Index: 0, LastChunk: true,
+			Parts: []Part{{Type: "data", Data: map[string]any{"prefix": scan.Prefix, "keys": scan.Keys, "count": scan.Count}}},
+		}, fmt.Sprintf("Scanned %d tenant-scoped KV key(s).", scan.Count), nil
+
+	case "docstore_researcher":
+		if s.docEngine == nil || !s.docEngine.Enabled() {
+			return Artifact{}, "", fmt.Errorf("docstore engine is not enabled")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		col, _ := dataInput["collection"].(string)
+		if col == "" {
+			cols := s.docEngine.Collections()
+			if len(cols) > 0 {
+				col = cols[0]
+			}
+		}
+		flt, _ := dataInput["filter"].(map[string]any)
+		res, err := s.docEngine.Find(ctx, tenant, docstore.FindRequest{Collection: col, Filter: flt, Limit: 20})
+		if err != nil {
+			return Artifact{}, "", err
+		}
+		return Artifact{
+			Name: "docstore_results", Index: 0, LastChunk: true,
+			Parts: []Part{{Type: "data", Data: map[string]any{"collection": col, "documents": res.Documents, "count": res.Count}}},
+		}, fmt.Sprintf("Found %d tenant-scoped document(s) in %q.", res.Count, col), nil
+
+	case "olap_analyst":
+		if s.olapEngine == nil || !s.olapEngine.Enabled() {
+			return Artifact{}, "", fmt.Errorf("olap engine is not enabled")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		sqlText := extractSQLFromText(textInput)
+		if v, ok := dataInput["sql"].(string); ok && v != "" {
+			sqlText = v
+		}
+		res, err := s.olapEngine.Query(ctx, tenant, olap.QueryRequest{SQL: sqlText})
+		if err != nil {
+			return Artifact{}, "", err
+		}
+		return Artifact{
+			Name: "olap_result", Index: 0, LastChunk: true,
+			Parts: []Part{{Type: "data", Data: map[string]any{"rows": res.Rows, "row_count": res.RowCount}}},
+		}, fmt.Sprintf("Executed read-only OLAP query (%d row(s)).", res.RowCount), nil
+
 	default: // "schema_explorer"
 		query := textInput
 		if q, ok := dataInput["query"].(string); ok && q != "" {
@@ -492,6 +588,12 @@ func inferSkillAndInput(msg Message) (skill, text string, data map[string]any) {
 		return "semantic_kpi_analyst", text, data
 	case strings.Contains(low, "advisor") || strings.Contains(low, "slow quer") || strings.Contains(low, "index"):
 		return "db_performance_advisor", text, data
+	case strings.Contains(low, "redis") || strings.Contains(low, "valkey") || strings.Contains(low, "kv "):
+		return "kv_inspector", text, data
+	case strings.Contains(low, "firestore") || strings.Contains(low, "mongodb") || strings.Contains(low, "document") || strings.Contains(low, "collection"):
+		return "docstore_researcher", text, data
+	case strings.Contains(low, "clickhouse") || strings.Contains(low, "olap"):
+		return "olap_analyst", text, data
 	case strings.Contains(low, "search docs") || strings.Contains(low, "rag") || strings.Contains(low, "refund") || strings.Contains(low, "policy"):
 		return "hybrid_rag_researcher", text, data
 	default:

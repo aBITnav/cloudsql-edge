@@ -34,6 +34,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/migrate"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/olap"
+	"github.com/aBITnav/cloudsql-edge/internal/polyglot"
 	"github.com/aBITnav/cloudsql-edge/internal/realtime"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
@@ -79,6 +80,9 @@ type Server struct {
 	kvEngine     *kv.Engine
 	docEngine    *docstore.Engine
 	olapEngine   *olap.Engine
+	drift        *schema.DriftDetector
+	tripwire     *guardrails.Tripwire
+	joiner       *polyglot.Joiner
 	restEntities map[string]config.RESTEntityConfig
 	vecCols      map[string]config.VectorCollectionConfig
 	metrics      *observability.Registry
@@ -150,10 +154,15 @@ func NewServerWithRouter(
 	kvEng := kv.NewEngine(cfg.KV, redactor)
 	docEng := docstore.NewEngine(cfg.DocStore, redactor, nil)
 	olapEng := olap.NewEngine(cfg.OLAP, nil)
+	driftDet := schema.NewDriftDetector()
+	tripwire := guardrails.NewTripwire(cfg.Guardrails.Tripwire)
+	joiner := polyglot.NewJoiner(cfg, engine, kvEng, docEng, redactor)
+	a2aSrv.SetV4Engines(kvEng, docEng, olapEng)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)
 	mcpSrv.SetPlanMonitor(planMonitor)
 	mcpSrv.SetV3Services(memStore, bqFed, finopsTracker)
 	mcpSrv.SetV4Engines(kvEng, docEng, olapEng)
+	mcpSrv.SetV41Services(joiner, driftDet)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
@@ -197,6 +206,9 @@ func NewServerWithRouter(
 		kvEngine:     kvEng,
 		docEngine:    docEng,
 		olapEngine:   olapEng,
+		drift:        driftDet,
+		tripwire:     tripwire,
+		joiner:       joiner,
 		restEntities: restEntities,
 		vecCols:      vecCols,
 		metrics:      metrics,
@@ -381,6 +393,20 @@ func (s *Server) registerRoutes() {
 	if s.cfg.OLAP.Enabled {
 		s.mux.Handle("POST /v1/olap/query", s.requireAuth(auth.ScopeQueryRead, s.handleOLAPQuery))
 	}
+
+	// RLS Posture Audit, Schema Drift, Behavioral Tripwire, JIT Break-Glass Tokens, Polyglot Join & Summarizer
+	s.mux.Handle("GET /v1/schema/rls-audit", s.requireAuth(auth.ScopeQueryRead, s.handleRLSAudit))
+	s.mux.Handle("GET /v1/schema/drift", s.requireAuth(auth.ScopeQueryRead, s.handleSchemaDrift))
+	s.mux.Handle("POST /v1/schema/drift/baseline", s.requireAuth(auth.ScopeAdmin, s.handleSchemaDriftBaseline))
+	s.mux.Handle("GET /v1/security/tripwire", s.requireAuth(auth.ScopeAdmin, s.handleTripwireStatus))
+	s.mux.Handle("POST /v1/security/tripwire/unblock", s.requireAuth(auth.ScopeAdmin, s.handleTripwireUnblock))
+	if s.cfg.Auth.JIT.Enabled {
+		s.mux.Handle("POST /v1/tokens/jit", s.requireAuth(auth.ScopeAdmin, s.handleJITTokenMint))
+		s.mux.Handle("GET /v1/tokens/jit", s.requireAuth(auth.ScopeAdmin, s.handleJITTokenList))
+		s.mux.Handle("DELETE /v1/tokens/jit/{jti}", s.requireAuth(auth.ScopeAdmin, s.handleJITTokenRevoke))
+	}
+	s.mux.Handle("POST /v1/polyglot/join", s.requireAuth(auth.ScopeQueryRead, s.handlePolyglotJoin))
+	s.mux.Handle("POST /v1/results/summarize", s.requireAuth(auth.ScopeQueryRead, s.handleResultSummarize))
 
 	// Authenticated WebSocket wire tunnel
 	s.mux.Handle("GET /v1/ws", s.requireAuth(auth.ScopeWS, s.wsTun.ServeHTTP))
@@ -945,6 +971,12 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		"kv_engine":             s.cfg.KV.Enabled,
 		"docstore_engine":       s.cfg.DocStore.Enabled,
 		"olap_engine":           s.cfg.OLAP.Enabled,
+		"rls_posture_audit":     true,
+		"schema_drift":          true,
+		"tripwire_firewall":     s.cfg.Guardrails.Tripwire.Enabled,
+		"jit_tokens":            s.cfg.Auth.JIT.Enabled,
+		"polyglot_join":         true,
+		"adaptive_summarizer":   true,
 		"cloud_tasks":           s.cfg.CloudTasks.Enabled,
 		"migrations_guard":      s.cfg.Migrations.Enabled,
 		"bigquery_federated":    s.cfg.BigQuery.Enabled,
@@ -965,10 +997,17 @@ func (s *Server) recordAudit(
 	dryRun bool,
 	cacheStatus string,
 ) {
+	tenant, _ := p.ClaimValue("tenant_id")
+	if s.tripwire != nil && s.tripwire.Enabled() {
+		if status == "blocked" {
+			s.tripwire.RecordDenial(p.Subject, tenant, errCode)
+		} else if status == "ok" {
+			s.tripwire.RecordActivity(p.Subject, tenant, int64(rowCount), piiRedacted)
+		}
+	}
 	if !s.cfg.Audit.Enabled || s.auditLog == nil {
 		return
 	}
-	tenant, _ := p.ClaimValue("tenant_id")
 	s.auditLog.Record(audit.Event{
 		RequestID:      requestIDFromContext(r.Context()),
 		Principal:      p.Subject,
@@ -1634,6 +1673,9 @@ func (s *Server) requireAuth(requiredScope string, next http.HandlerFunc) http.H
 			} else if errors.Is(err, auth.ErrInvalidAudience) {
 				code = "INVALID_AUDIENCE"
 				hint = "Token audience/resource indicator must match auth.oauth21.resource_url (RFC 8707)."
+			} else if errors.Is(err, auth.ErrTokenExhaustedOrRevoked) {
+				code = "TOKEN_EXHAUSTED_OR_REVOKED"
+				hint = "This JIT break-glass token has reached its max_uses limit or been revoked."
 			}
 			// RFC 9728 OAuth 2.1 Protected Resource Metadata discovery header for MCP 2026 clients.
 			base := strings.TrimRight(s.cfg.Server.PublicBaseURL, "/")
@@ -1658,6 +1700,20 @@ func (s *Server) requireAuth(requiredScope string, next http.HandlerFunc) http.H
 			w.Header().Set("Retry-After", "1")
 			s.writeError(w, r, http.StatusTooManyRequests, "RATE_LIMITED", "request rate limit exceeded", "Back off exponentially and retry after 1 second.", true, "")
 			return
+		}
+
+		// Behavioral Anomaly & Data-Exfiltration Agent Firewall (admins calling /v1/security/tripwire exempt so they can unblock!)
+		if s.tripwire != nil && s.tripwire.Enabled() && !(principal.HasScope(auth.ScopeAdmin) && strings.HasPrefix(r.URL.Path, "/v1/security/tripwire")) {
+			blocked, downgradeRO, reason := s.tripwire.Check(principal.Subject)
+			if blocked {
+				s.writeError(w, r, http.StatusForbidden, "AGENT_QUARANTINED",
+					"principal temporarily quarantined by behavioral exfiltration firewall: "+reason,
+					"Contact an administrator to review /v1/security/tripwire and unblock if legitimate.", false, "")
+				return
+			}
+			if downgradeRO {
+				principal.ReadOnly = true
+			}
 		}
 
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))

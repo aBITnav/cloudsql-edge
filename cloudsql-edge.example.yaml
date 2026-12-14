@@ -80,6 +80,7 @@ kv:
   tenant_prefix_template: "tenant:${tenant}:"
   enforce_tenant_prefix: true # Blocks cross-tenant keys; blocks FLUSHALL/KEYS/CONFIG/EVAL
   read_only: false
+  require_approval_writes: false # Route SET/DEL through 2-phase human approval when true
   max_scan_keys: 100
 
 # Optional governed Document Store engine (Firestore REST / MongoDB Data API / Cosmos / Mock)
@@ -89,6 +90,7 @@ docstore:
   tenant_field: "tenant_id"
   enforce_tenant_filter: true # Server-side tenant_id overwrite; blocks $where/$function/$or bypasses
   allowed_collections: ["customers", "tickets"]
+  require_approval_writes: false # Route update/delete through 2-phase human approval when true
   max_limit: 100
 
 # Optional governed ClickHouse HTTP / Multi-Cloud OLAP analytics engine
@@ -135,6 +137,11 @@ auth:
     secret_name: "cloudsql-edge-signing-key"
     poll_interval: 5m
   jwks_providers: [] # Optional multi-cloud OIDC/JWKS (AWS Cognito, AWS ALB X-Amzn-Oidc-Data, Azure Entra ID, Okta)
+  jit:
+    enabled: true # Zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit)
+    default_ttl: 5m
+    max_ttl: 1h
+    require_ticket_id: true
   #  - name: "azure-entra"
   #    issuer: "https://login.microsoftonline.com/<tenant-id>/v2.0"
   #    audience: "api://cloudsql-edge"
@@ -183,6 +190,14 @@ guardrails:
     enabled: true
     cost_regression_factor: 2.5
     alert_on_seq_scan_regress: true
+  tripwire:
+    enabled: true # Behavioral Anomaly & Data-Exfiltration Agent Firewall
+    window: 60s
+    max_guardrail_denials: 3
+    max_pii_redactions: 250
+    max_rows_extracted: 50000
+    action: quarantine # quarantine (403) | downgrade_readonly
+    quarantine_ttl: 15m
   pii:
     enabled: true
     apply_to_http: false

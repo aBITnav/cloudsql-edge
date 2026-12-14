@@ -9,6 +9,7 @@ ADK Sessions, and FinOps tracking — WITHOUT running any CLI binary or sidecar 
 from __future__ import annotations
 
 import datetime as _dt
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -92,6 +93,10 @@ class EmbeddedEdgeRuntime:
         doc_allowed_collections: list[str] | None = None,
         olap_endpoint: str | None = None,
         metrics: dict[str, dict[str, Any]] | None = None,
+        tripwire_enabled: bool = False,
+        tripwire_max_denials: int = 3,
+        tripwire_window_seconds: float = 60.0,
+        tripwire_quarantine_seconds: float = 900.0,
     ) -> None:
         self.engine = engine.lower()
         self.dsn = dsn
@@ -161,6 +166,13 @@ class EmbeddedEdgeRuntime:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._approvals: dict[str, dict[str, Any]] = {}
         self._finops: list[dict[str, Any]] = []
+        self._tripwire_enabled = tripwire_enabled
+        self._tripwire_max_denials = max(1, tripwire_max_denials)
+        self._tripwire_window = tripwire_window_seconds
+        self._tripwire_quarantine = tripwire_quarantine_seconds
+        self._tw_denials: dict[str, list[float]] = {}
+        self._tw_quarantined: dict[str, tuple[float, str]] = {}
+        self._tw_alerts: list[dict[str, Any]] = []
 
     def close(self) -> None:
         with self._lock:
@@ -330,6 +342,42 @@ class EmbeddedEdgeRuntime:
         s = _RE_SSN.sub("[REDACTED_SSN]", s)
         return s
 
+    def _check_tripwire(self, principal: str) -> None:
+        if not self._tripwire_enabled or not principal:
+            return
+        with self._lock:
+            q = self._tw_quarantined.get(principal)
+            if q and time.time() < q[0]:
+                raise GuardrailViolationError("AGENT_QUARANTINED", f"Principal {principal!r} quarantined by behavioral firewall: {q[1]}")
+            if q:
+                del self._tw_quarantined[principal]
+
+    def _record_tripwire_denial(self, principal: str, code: str) -> None:
+        if not self._tripwire_enabled or not principal:
+            return
+        now = time.time()
+        with self._lock:
+            arr = [ts for ts in self._tw_denials.get(principal, []) if now - ts <= self._tripwire_window]
+            arr.append(now)
+            self._tw_denials[principal] = arr
+            if len(arr) >= self._tripwire_max_denials:
+                reason = f"{len(arr)} security denials in {self._tripwire_window:.0f}s (latest: {code})"
+                self._tw_quarantined[principal] = (now + self._tripwire_quarantine, reason)
+                self._tw_alerts.append({"principal": principal, "reason": reason, "triggered_at": now})
+
+    def tripwire_status(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            quarantined = [{"subject": k, "reason": r, "expires_at": exp} for k, (exp, r) in self._tw_quarantined.items() if now < exp]
+            return {"enabled": self._tripwire_enabled, "quarantined": quarantined, "alerts": list(self._tw_alerts)}
+
+    def tripwire_unblock(self, principal: str) -> bool:
+        with self._lock:
+            existed = principal in self._tw_quarantined or principal in self._tw_denials
+            self._tw_quarantined.pop(principal, None)
+            self._tw_denials.pop(principal, None)
+            return existed
+
     def query(
         self,
         sql: str,
@@ -344,9 +392,14 @@ class EmbeddedEdgeRuntime:
         allow_writes: bool = True,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        self._check_tripwire(principal)
         tenant = tenant_id if tenant_id is not None else self.default_tenant
         eff_role = role if role is not None else self.default_role
-        kind = self._validate_sql(sql, allow_writes=allow_writes or dry_run)
+        try:
+            kind = self._validate_sql(sql, allow_writes=allow_writes or dry_run)
+        except GuardrailViolationError as exc:
+            self._record_tripwire_denial(principal, exc.code)
+            raise
 
         if kind == "write" and self.require_approval_writes and not dry_run:
             prop = self.propose_mutation(sql, params or [], tenant_id=tenant, principal=principal)
@@ -853,6 +906,184 @@ class EmbeddedEdgeRuntime:
                 }
             ],
         }
+
+    # --- v4.1: Self-Healing SQL, Polyglot Join, Adaptive Summarizer + Charts & RLS Audit ---
+
+    def safe_query(
+        self,
+        sql: str,
+        params: list[Any] | None = None,
+        *,
+        tenant_id: str | None = None,
+        role: str | None = None,
+        principal: str = "adk-python-agent",
+        sample_size: int = 5,
+    ) -> dict[str, Any]:
+        """Self-healing SQL loop: auto-repairs trailing ';', dialect placeholders, and missing LIMIT,
+        suggests closest schema column on typo errors, and attaches statistical summary + chart spec."""
+        orig = sql
+        cur = sql.strip()
+        repairs: list[str] = []
+        if cur.endswith(";"):
+            cur = cur.rstrip("; \t\r\n")
+            repairs.append("trimmed_trailing_semicolon")
+        upper = cur.upper()
+        if upper.startswith("SELECT ") and " FROM " in upper and " LIMIT " not in upper and not re.search(r"(?i)\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", cur):
+            cur = f"{cur} LIMIT 100"
+            repairs.append("appended_default_limit_100")
+
+        try:
+            res = self.query(cur, params, tenant_id=tenant_id, role=role, principal=principal, allow_writes=False)
+        except Exception as exc:
+            msg = str(exc)
+            m = re.search(r"no such column:\s*([a-zA-Z0-9_]+)", msg)
+            if m and self._conn is not None:
+                bad_col = m.group(1)
+                known = self._list_all_sqlite_columns()
+                suggestions = difflib.get_close_matches(bad_col, known, n=3, cutoff=0.5)
+                raise ValueError(f"SQL column {bad_col!r} does not exist. Did you mean: {suggestions or known[:8]}?") from exc
+            raise
+        summary = self.summarize_rows(res["rows"], sample_size=sample_size)
+        return {
+            **res,
+            "original_sql": orig,
+            "executed_sql": cur,
+            "repaired": bool(repairs),
+            "repairs_applied": repairs,
+            "summary": summary,
+        }
+
+    def _list_all_sqlite_columns(self) -> list[str]:
+        cols: set[str] = set()
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            for (tbl,) in cur.fetchall():
+                cur.execute(f"PRAGMA table_info({tbl})")
+                for info in cur.fetchall():
+                    cols.add(str(info[1]))
+        return sorted(cols)
+
+    def polyglot_join(
+        self,
+        sql: str,
+        *,
+        params: list[Any] | None = None,
+        kv_joins: list[dict[str, Any]] | None = None,
+        doc_joins: list[dict[str, Any]] | None = None,
+        tenant_id: str | None = None,
+        role: str | None = None,
+        principal: str = "adk-python-agent",
+        max_rows: int = 50,
+    ) -> dict[str, Any]:
+        """Execute one governed SQL query and enrich each row with tenant-scoped Redis/KV & DocStore lookups."""
+        tenant = tenant_id if tenant_id is not None else self.default_tenant
+        sql_res = self.query(sql, params, tenant_id=tenant, role=role, principal=principal, max_rows=min(max_rows, 200), allow_writes=False)
+        kv_lookups = doc_lookups = 0
+        enriched: list[dict[str, Any]] = []
+        for row in sql_res["rows"]:
+            out = dict(row)
+            for kj in kv_joins or []:
+                tmpl, tgt = str(kj.get("key_template", "")), str(kj.get("target_field", ""))
+                if not tmpl or not tgt:
+                    continue
+                key = re.sub(r"\{([a-zA-Z0-9_]+)\}", lambda m: str(row.get(m.group(1), "")), tmpl)
+                kv_res = self.kv_get(key, tenant_id=tenant)
+                kv_lookups += 1
+                val = kv_res.get("value")
+                if kj.get("parse_json") and isinstance(val, str) and val.strip().startswith("{"):
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        pass
+                out[tgt] = val
+            for dj in doc_joins or []:
+                col, tgt = str(dj.get("collection", "")), str(dj.get("target_field", ""))
+                if not col or not tgt:
+                    continue
+                flt: dict[str, Any] = {}
+                if dj.get("foreign_field") and dj.get("sql_field") and row.get(dj["sql_field"]) is not None:
+                    flt[dj["foreign_field"]] = row[dj["sql_field"]]
+                d_res = self.doc_find(col, flt, limit=int(dj.get("limit_per_row", 10)), tenant_id=tenant, role=role)
+                doc_lookups += 1
+                out[tgt] = d_res.get("documents", [])
+            enriched.append(out)
+        return {
+            "rows": enriched,
+            "row_count": len(enriched),
+            "tenant_scope": tenant,
+            "kv_lookups": kv_lookups,
+            "doc_lookups": doc_lookups,
+        }
+
+    def summarize_rows(self, rows: list[dict[str, Any]], *, sample_size: int = 5) -> dict[str, Any]:
+        """Compute deterministic column distributions plus Vega-Lite v5 & Mermaid xychart-beta chart specs."""
+        if not rows:
+            return {"total_rows": 0, "sampled_rows": 0, "columns": [], "sample": []}
+        sample = rows[: max(1, sample_size)]
+        cols_meta: list[dict[str, Any]] = []
+        first_cat: str | None = None
+        first_num: str | None = None
+        for col in sorted({k for r in rows for k in r.keys()}):
+            vals = [r.get(col) for r in rows if r.get(col) is not None]
+            nulls = len(rows) - len(vals)
+            if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+                svals = sorted(float(v) for v in vals)
+                p50 = svals[max(0, math.ceil(0.50 * len(svals)) - 1)]
+                p95 = svals[max(0, math.ceil(0.95 * len(svals)) - 1)]
+                cols_meta.append({
+                    "name": col, "kind": "numeric", "count": len(svals), "null_count": nulls,
+                    "min": svals[0], "max": svals[-1], "mean": round(sum(svals) / len(svals), 3), "p50": p50, "p95": p95,
+                })
+                if first_num is None and not col.lower().endswith("id"):
+                    first_num = col
+            else:
+                freq: dict[str, int] = {}
+                for v in vals:
+                    freq[str(v)] = freq.get(str(v), 0) + 1
+                top = sorted(freq.items(), key=lambda x: (-x[1], x[0]))[:8]
+                cols_meta.append({
+                    "name": col, "kind": "categorical", "count": len(vals), "null_count": nulls,
+                    "distinct_count": len(freq), "top_values": [{"value": k, "count": c} for k, c in top],
+                })
+                if first_cat is None and len(freq) <= 30:
+                    first_cat = col
+
+        out: dict[str, Any] = {"total_rows": len(rows), "sampled_rows": len(sample), "columns": cols_meta, "sample": sample}
+        if first_cat and first_num:
+            crows = rows[:20]
+            out["vega_lite_spec"] = {
+                "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+                "mark": "bar",
+                "data": {"values": crows},
+                "encoding": {"x": {"field": first_cat, "type": "nominal"}, "y": {"field": first_num, "type": "quantitative"}},
+            }
+            xs = ", ".join(json.dumps(str(r.get(first_cat, ""))) for r in crows)
+            ys = ", ".join(f"{float(r.get(first_num, 0)):.2f}" for r in crows)
+            out["mermaid_chart"] = f'xychart-beta\n  title "{first_num} by {first_cat}"\n  x-axis [{xs}]\n  bar [{ys}]'
+        return out
+
+    def rls_audit(self) -> dict[str, Any]:
+        """Audit embedded SQLite/SQL tables for tenant_id columns and RLS enforcement posture."""
+        findings: list[dict[str, Any]] = []
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            tables = [r[0] for r in cur.fetchall()]
+            for tbl in tables:
+                cur.execute(f"PRAGMA table_info({tbl})")
+                cols = [str(info[1]).lower() for info in cur.fetchall()]
+                tcol = next((c for c in ("tenant_id", "org_id", "organization_id", "account_id") if c in cols), "")
+                if tcol:
+                    findings.append({
+                        "table": tbl,
+                        "tenant_column": tcol,
+                        "rls_enforced": self.enforce_rls,
+                        "severity": "ok" if self.enforce_rls else "critical",
+                        "remediation_ddl": "" if self.enforce_rls else f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY;",
+                    })
+        crit = sum(1 for f in findings if f["severity"] == "critical")
+        return {"dialect": self.engine, "tenant_tables": len(findings), "critical_findings": crit, "passed": crit == 0, "findings": findings}
 
 
 def _read_resp(f: Any) -> Any:

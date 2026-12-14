@@ -19,6 +19,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/httpapi"
+	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/pgwire"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
@@ -71,6 +72,8 @@ func run(args []string) error {
 		return runMigrate(args[1:])
 	case "seed":
 		return runSeed(args[1:])
+	case "rls-audit":
+		return runRLSAudit(args[1:])
 	case "validate-config":
 		return runValidateConfig(args[1:])
 	case "version", "--version", "-v":
@@ -175,12 +178,18 @@ func runServe(args []string) error {
 
 	apiServer := httpapi.NewServerWithRouter(cfg, router, authenticator, logger)
 
-	// Optional zero-downtime Google Secret Manager dual-key rotation watcher
-	var secretWatcher *gcp.SecretManagerWatcher
+	// Optional zero-downtime Multi-Cloud Secret Rotation watcher (GCP Secret Manager, AWS Secrets Manager, or Azure Key Vault)
 	if cfg.Auth.SecretRotation.Enabled {
-		secretWatcher = gcp.NewSecretManagerWatcher(cfg.Auth.SecretRotation, authenticator, os.Getenv("CLOUDSQL_EDGE_GCP_TOKEN"), nil)
-		secretWatcher.Start()
-		defer secretWatcher.Stop()
+		switch cfg.Auth.SecretRotation.Provider {
+		case config.ProviderAWS, config.ProviderAzure:
+			mcWatcher := multicloud.NewCloudSecretWatcher(cfg.Auth.SecretRotation, authenticator, nil)
+			mcWatcher.Start()
+			defer mcWatcher.Stop()
+		default:
+			gcpWatcher := gcp.NewSecretManagerWatcher(cfg.Auth.SecretRotation, authenticator, os.Getenv("CLOUDSQL_EDGE_GCP_TOKEN"), nil)
+			gcpWatcher.Start()
+			defer gcpWatcher.Stop()
+		}
 	}
 
 	// Zero-downtime SIGHUP config signing-key hot-reload

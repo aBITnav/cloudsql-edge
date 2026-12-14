@@ -88,6 +88,10 @@ const studioHTML = `<!doctype html>
       <button class="secondary" onclick="loadKVScan()">KV/Redis Scan</button>
       <button class="secondary" onclick="loadDocFind()">DocStore Find</button>
       <button class="secondary" onclick="loadOLAP()">ClickHouse OLAP</button>
+      <button class="secondary" onclick="loadRLSAudit()">RLS Audit</button>
+      <button class="secondary" onclick="loadDrift()">Schema Drift</button>
+      <button class="secondary" onclick="loadTripwire()">Tripwire Firewall</button>
+      <button class="secondary" onclick="runPolyglotJoin()">Polyglot Join</button>
       <input id="sseChannel" value="orders_changed" placeholder="SSE channel" style="width:140px" />
       <button class="secondary" onclick="publishSSE()">Publish SSE Event</button>
     </div>
@@ -207,6 +211,29 @@ const studioHTML = `<!doctype html>
   }
   async function loadOLAP() {
     const res = await fetch('/v1/olap/query', { method: 'POST', headers: hdrs(), body: JSON.stringify({ sql: 'SELECT count() FROM events' }) });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadRLSAudit() {
+    const res = await fetch('/v1/schema/rls-audit', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadDrift() {
+    const res = await fetch('/v1/schema/drift', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadTripwire() {
+    const res = await fetch('/v1/security/tripwire', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function runPolyglotJoin() {
+    const res = await fetch('/v1/polyglot/join', {
+      method: 'POST', headers: hdrs(),
+      body: JSON.stringify({
+        sql: 'SELECT id, name, email FROM users WHERE active = true',
+        kv_joins: [{ key_template: 'session:u{id}', target_field: 'redis_session', parse_json: true }],
+        doc_joins: [{ collection: 'tickets', target_field: 'tickets', limit_per_row: 3 }]
+      })
+    });
     document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
   }
   async function publishSSE() {

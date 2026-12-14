@@ -402,6 +402,48 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "OLAP query rows"}},
 				},
 			},
+			"/v1/schema/rls-audit": map[string]any{
+				"get": map[string]any{
+					"operationId": "auditRLSPosture",
+					"summary":     "Audit multi-tenant tables for missing ENABLE/FORCE ROW LEVEL SECURITY and active pg_policies",
+					"responses":   map[string]any{"200": map[string]any{"description": "RLS posture audit report"}},
+				},
+			},
+			"/v1/schema/drift": map[string]any{
+				"get": map[string]any{
+					"operationId": "detectSchemaDrift",
+					"summary":     "Compare current live schema & RLS posture against the golden baseline snapshot",
+					"responses":   map[string]any{"200": map[string]any{"description": "Schema drift report"}},
+				},
+			},
+			"/v1/security/tripwire": map[string]any{
+				"get": map[string]any{
+					"operationId": "getTripwireStatus",
+					"summary":     "Inspect Behavioral Anomaly & Data-Exfiltration Agent Firewall alerts and quarantined principals",
+					"responses":   map[string]any{"200": map[string]any{"description": "Tripwire status"}},
+				},
+			},
+			"/v1/tokens/jit": map[string]any{
+				"post": map[string]any{
+					"operationId": "mintJITToken",
+					"summary":     "Mint a short-lived, ticket-bound, optionally single-use break-glass JWT (requires admin scope)",
+					"responses":   map[string]any{"201": map[string]any{"description": "Minted JIT token"}},
+				},
+			},
+			"/v1/polyglot/join": map[string]any{
+				"post": map[string]any{
+					"operationId": "polyglotJoin",
+					"summary":     "Execute a governed read-only SQL query and enrich each row from Redis/Valkey KV and/or DocStore in one call",
+					"responses":   map[string]any{"200": map[string]any{"description": "Enriched polyglot rows"}},
+				},
+			},
+			"/v1/results/summarize": map[string]any{
+				"post": map[string]any{
+					"operationId": "summarizeQueryResults",
+					"summary":     "Generate deterministic statistical summaries plus Vega-Lite v5 and Mermaid xychart-beta specs from query rows",
+					"responses":   map[string]any{"200": map[string]any{"description": "Adaptive statistical summary & chart spec"}},
+				},
+			},
 			"/.well-known/oauth-protected-resource": map[string]any{
 				"get": map[string]any{
 					"operationId": "oauthProtectedResourceMetadata",

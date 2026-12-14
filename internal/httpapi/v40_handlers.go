@@ -50,6 +50,27 @@ func (s *Server) handleKVSet(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", false, "")
 		return
 	}
+	if s.cfg.KV.RequireApprovalWrites && !req.DryRun && s.approvals != nil {
+		preview, pErr := s.kvEngine.Set(r.Context(), tenant, req.Key, req.Value, req.TTLSeconds, true, principal.ReadOnly)
+		if pErr != nil {
+			s.writeKVError(w, r, principal, "SET", req.Key, pErr)
+			return
+		}
+		prop, aErr := s.approvals.Propose(r.Context(), principal.Subject, "kv_set", "KV SET "+preview.Key, []any{req.Key, req.Value}, nil, &db.QueryResult{
+			Rows: []map[string]any{{"command": "SET", "key": preview.Key, "dry_run": true}}, RowCount: 1,
+		})
+		if aErr != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "APPROVAL_ERROR", aErr.Error(), "", false, "")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "pending_approval",
+			"approval_id":     prop.ID,
+			"approval_token":  prop.ApprovalToken,
+			"dry_run_preview": preview,
+		})
+		return
+	}
 	res, err := s.kvEngine.Set(r.Context(), tenant, req.Key, req.Value, req.TTLSeconds, req.DryRun, principal.ReadOnly)
 	if err != nil {
 		s.writeKVError(w, r, principal, "SET", req.Key, err)
@@ -68,6 +89,27 @@ func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.decodeJSON(w, r, &req); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", false, "")
+		return
+	}
+	if s.cfg.KV.RequireApprovalWrites && !req.DryRun && s.approvals != nil {
+		preview, pErr := s.kvEngine.Delete(r.Context(), tenant, req.Key, true, principal.ReadOnly)
+		if pErr != nil {
+			s.writeKVError(w, r, principal, "DEL", req.Key, pErr)
+			return
+		}
+		prop, aErr := s.approvals.Propose(r.Context(), principal.Subject, "kv_delete", "KV DEL "+preview.Key, []any{req.Key}, nil, &db.QueryResult{
+			Rows: []map[string]any{{"command": "DEL", "key": preview.Key, "dry_run": true}}, RowCount: 1,
+		})
+		if aErr != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "APPROVAL_ERROR", aErr.Error(), "", false, "")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "pending_approval",
+			"approval_id":     prop.ID,
+			"approval_token":  prop.ApprovalToken,
+			"dry_run_preview": preview,
+		})
 		return
 	}
 	res, err := s.kvEngine.Delete(r.Context(), tenant, req.Key, req.DryRun, principal.ReadOnly)
@@ -190,6 +232,29 @@ func (s *Server) handleDocUpdate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", false, "")
 		return
 	}
+	if s.cfg.DocStore.RequireApprovalWrites && !req.DryRun && s.approvals != nil {
+		drReq := req
+		drReq.DryRun = true
+		preview, pErr := s.docEngine.Update(r.Context(), tenant, drReq, principal.ReadOnly)
+		if pErr != nil {
+			s.writeDocError(w, r, principal, "update", req.Collection, pErr)
+			return
+		}
+		prop, aErr := s.approvals.Propose(r.Context(), principal.Subject, "doc_update", "DOC UPDATE "+req.Collection, nil, nil, &db.QueryResult{
+			Rows: []map[string]any{{"operation": "update", "collection": req.Collection, "matched": preview.Matched}}, RowCount: 1,
+		})
+		if aErr != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "APPROVAL_ERROR", aErr.Error(), "", false, "")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "pending_approval",
+			"approval_id":     prop.ID,
+			"approval_token":  prop.ApprovalToken,
+			"dry_run_preview": preview,
+		})
+		return
+	}
 	res, err := s.docEngine.Update(r.Context(), tenant, req, principal.ReadOnly)
 	if err != nil {
 		s.writeDocError(w, r, principal, "update", req.Collection, err)
@@ -205,6 +270,29 @@ func (s *Server) handleDocDelete(w http.ResponseWriter, r *http.Request) {
 	var req docstore.WriteRequest
 	if err := s.decodeJSON(w, r, &req); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", false, "")
+		return
+	}
+	if s.cfg.DocStore.RequireApprovalWrites && !req.DryRun && s.approvals != nil {
+		drReq := req
+		drReq.DryRun = true
+		preview, pErr := s.docEngine.Delete(r.Context(), tenant, drReq, principal.ReadOnly)
+		if pErr != nil {
+			s.writeDocError(w, r, principal, "delete", req.Collection, pErr)
+			return
+		}
+		prop, aErr := s.approvals.Propose(r.Context(), principal.Subject, "doc_delete", "DOC DELETE "+req.Collection, nil, nil, &db.QueryResult{
+			Rows: []map[string]any{{"operation": "delete", "collection": req.Collection, "matched": preview.Matched}}, RowCount: 1,
+		})
+		if aErr != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "APPROVAL_ERROR", aErr.Error(), "", false, "")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":          "pending_approval",
+			"approval_id":     prop.ID,
+			"approval_token":  prop.ApprovalToken,
+			"dry_run_preview": preview,
+		})
 		return
 	}
 	res, err := s.docEngine.Delete(r.Context(), tenant, req, principal.ReadOnly)

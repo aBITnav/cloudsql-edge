@@ -177,11 +177,36 @@ class CloudSQLEdgeToolset(_ADKBaseToolset):  # type: ignore[misc]
             """Synthesize zero-downtime CREATE INDEX CONCURRENTLY recommendations."""
             return b.recommend_indexes()
 
+        def safe_query(sql: str, params: list[Any] | None = None, sample_size: int = 5, tool_context: Any = None) -> dict[str, Any]:
+            """Self-healing SQL execution: auto-repairs trailing ';', bounds unbounded SELECT with LIMIT 100, suggests schema columns on typos, and returns statistical summary + Vega-Lite/Mermaid charts."""
+            tenant, role, user = _ctx_tenant_role(tool_context, dt, dr)
+            if is_embedded:
+                return b.safe_query(sql, params, tenant_id=tenant, role=role, principal=user, sample_size=sample_size)
+            res = b.query(sql, params)
+            return {**res, "summary": b.summarize_rows(res.get("rows", []), sample_size=sample_size)}
+
+        def polyglot_join(
+            sql: str,
+            kv_joins: list[dict[str, Any]] | None = None,
+            doc_joins: list[dict[str, Any]] | None = None,
+            max_rows: int = 50,
+            tool_context: Any = None,
+        ) -> dict[str, Any]:
+            """Execute one governed SQL query and enrich every row with tenant-scoped Redis/KV & DocStore lookups."""
+            tenant, role, user = _ctx_tenant_role(tool_context, dt, dr)
+            if is_embedded:
+                return b.polyglot_join(sql, kv_joins=kv_joins, doc_joins=doc_joins, tenant_id=tenant, role=role, principal=user, max_rows=max_rows)
+            return b.polyglot_join(sql, kv_joins=kv_joins, doc_joins=doc_joins, max_rows=max_rows)
+
+        def rls_audit() -> dict[str, Any]:
+            """Audit multi-tenant tables for Row-Level Security posture and generate remediation DDL."""
+            return b.rls_audit()
+
         all_tools: list[Callable[..., Any]] = [
-            query_sql, dry_run_sql, lint_sql, search_schema, query_metric,
+            query_sql, safe_query, dry_run_sql, lint_sql, search_schema, query_metric,
             kv_get, kv_set, kv_scan, kv_delete,
-            doc_find, doc_insert, olap_query,
-            memory_put, memory_search, finops_report, recommend_indexes,
+            doc_find, doc_insert, olap_query, polyglot_join,
+            memory_put, memory_search, finops_report, recommend_indexes, rls_audit,
         ]
         if self._read_only:
             all_tools = [fn for fn in all_tools if fn.__name__ not in ("kv_set", "kv_delete", "doc_insert")]

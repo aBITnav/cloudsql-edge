@@ -378,6 +378,64 @@ class CloudSQLEdgeClient:
             body["max_bytes_to_read"] = max_bytes_to_read
         return self._request("POST", "/v1/olap/query", body)
 
+    def rls_audit(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/schema/rls-audit")
+
+    def schema_drift(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/schema/drift")
+
+    def polyglot_join(
+        self,
+        sql: str,
+        *,
+        params: list[Any] | None = None,
+        kv_joins: list[dict[str, Any]] | None = None,
+        doc_joins: list[dict[str, Any]] | None = None,
+        max_rows: int = 50,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"sql": sql, "max_rows": max_rows}
+        if params:
+            body["params"] = params
+        if kv_joins:
+            body["kv_joins"] = kv_joins
+        if doc_joins:
+            body["doc_joins"] = doc_joins
+        return self._request("POST", "/v1/polyglot/join", body)
+
+    def summarize_rows(self, rows: list[dict[str, Any]], *, sample_size: int = 5) -> dict[str, Any]:
+        return self._request("POST", "/v1/results/summarize", {"rows": rows, "sample_size": sample_size})
+
+    def tripwire_status(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/security/tripwire")
+
+    def tripwire_unblock(self, subject: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/security/tripwire/unblock", {"subject": subject})
+
+    def mint_jit_token(
+        self,
+        sub: str,
+        *,
+        ticket_id: str = "",
+        reason: str = "",
+        ttl_seconds: int = 300,
+        max_uses: int = 1,
+        scopes: list[str] | None = None,
+        attributes: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"sub": sub, "ttl_seconds": ttl_seconds, "max_uses": max_uses}
+        if ticket_id:
+            body["ticket_id"] = ticket_id
+        if reason:
+            body["reason"] = reason
+        if scopes:
+            body["scopes"] = scopes
+        if attributes:
+            body["attributes"] = attributes
+        return self._request("POST", "/v1/tokens/jit", body)
+
+    def revoke_jit_token(self, jti: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/tokens/jit/{urllib.parse.quote(jti)}")
+
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
 

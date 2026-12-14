@@ -22,6 +22,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/olap"
+	"github.com/aBITnav/cloudsql-edge/internal/polyglot"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
 	"github.com/aBITnav/cloudsql-edge/internal/vector"
@@ -55,6 +56,8 @@ type Server struct {
 	kvEngine    *kv.Engine
 	docEngine   *docstore.Engine
 	olapEngine  *olap.Engine
+	joiner      *polyglot.Joiner
+	drift       *schema.DriftDetector
 	custom      map[string]config.MCPToolSpec
 	vecCols     map[string]config.VectorCollectionConfig
 }
@@ -130,6 +133,12 @@ func (s *Server) SetV4Engines(kvEng *kv.Engine, docEng *docstore.Engine, olapEng
 	s.kvEngine = kvEng
 	s.docEngine = docEng
 	s.olapEngine = olapEng
+}
+
+// SetV41Services attaches optional Polyglot Enrichment Joiner and Schema Drift Detector to MCP.
+func (s *Server) SetV41Services(joiner *polyglot.Joiner, drift *schema.DriftDetector) {
+	s.joiner = joiner
+	s.drift = drift
 }
 
 // ToolDescriptor is an exported tool definition for direct in-process embedding (pkg/adk) without HTTP/CLI.
@@ -703,12 +712,50 @@ func (s *Server) listTools() []toolDefinition {
 			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
 		})
 	}
-	tools = append(tools, toolDefinition{
-		Name:        "cloudsql_recommend_indexes",
-		Description: "Synthesize zero-downtime CREATE INDEX CONCURRENTLY DDL recommendations from FK metadata, slow queries, and EXPLAIN plan regressions.",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
-	})
+	tools = append(tools,
+		toolDefinition{
+			Name:        "cloudsql_recommend_indexes",
+			Description: "Synthesize zero-downtime CREATE INDEX CONCURRENTLY DDL recommendations from FK metadata, slow queries, and EXPLAIN plan regressions.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		},
+		toolDefinition{
+			Name:        "cloudsql_rls_audit",
+			Description: "Audit live multi-tenant tables for missing ENABLE/FORCE ROW LEVEL SECURITY or pg_policies and return remediation DDL.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		},
+		toolDefinition{
+			Name:        "cloudsql_summarize_query",
+			Description: "Execute a read-only SQL query and return compact statistical distributions (min/max/mean/p95/top-K) plus Vega-Lite v5 and Mermaid chart specs.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sql":         map[string]any{"type": "string"},
+					"sample_size": map[string]any{"type": "integer"},
+				},
+				"required": []string{"sql"},
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		},
+	)
+	if s.joiner != nil {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_polyglot_join",
+			Description: "Execute one governed read-only SQL query and enrich each row from Redis/Valkey KV and/or Firestore/MongoDB DocStore under unified tenant isolation.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sql":       map[string]any{"type": "string"},
+					"kv_joins":  map[string]any{"type": "array"},
+					"doc_joins": map[string]any{"type": "array"},
+					"max_rows":  map[string]any{"type": "integer"},
+				},
+				"required": []string{"sql"},
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		})
+	}
 	if s.kvEngine != nil && s.kvEngine.Enabled() {
 		tools = append(tools,
 			toolDefinition{
@@ -1235,6 +1282,43 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		slow, _ := s.engine.SlowQueries(qCtx, 15)
 		recs := guardrails.RecommendIndexes(s.engine.Dialect(), fks, slow, s.planMonitor.Regressions())
 		return okToolResult(map[string]any{"dialect": s.engine.Dialect(), "recommendations": recs}, false)
+
+	case "cloudsql_rls_audit":
+		rep, err := schema.AuditRLSPosture(qCtx, s.engine)
+		if err != nil {
+			return errToolResult("RLS_AUDIT_ERROR", err.Error(), "")
+		}
+		return okToolResult(rep, false)
+
+	case "cloudsql_summarize_query":
+		sqlText, _ := p.Arguments["sql"].(string)
+		if _, pErr := guardrails.Validate(sqlText, guardrails.Options{ReadOnly: true, BlockDDL: true}); pErr != nil {
+			return errToolResult(pErr.Code, pErr.Message, pErr.Hint)
+		}
+		res, err := s.engine.Query(qCtx, sqlText, nil, db.QueryOptions{MaxRows: s.cfg.DefaultMaxRows, SessionVars: sessionVars, ReadOnlyTx: true})
+		if err != nil {
+			return errToolResult("QUERY_ERROR", err.Error(), "")
+		}
+		if s.redactor != nil {
+			s.redactor.RedactResultWithContext(res, true, guardrails.ABACContext{Principal: principal, Channel: "mcp"})
+		}
+		sampleSize := intArg(p.Arguments["sample_size"])
+		return okToolResult(schema.SummarizeRows(res.Rows, sampleSize), s.guardrails.PII.FenceMCPOutput)
+
+	case "cloudsql_polyglot_join":
+		if s.joiner == nil {
+			return errToolResult("POLYGLOT_DISABLED", "polyglot joiner is not configured", "")
+		}
+		rawBytes, _ := json.Marshal(p.Arguments)
+		var jReq polyglot.JoinRequest
+		if err := json.Unmarshal(rawBytes, &jReq); err != nil {
+			return errToolResult("INVALID_ARGS", err.Error(), "")
+		}
+		res, err := s.joiner.Execute(qCtx, principal, jReq)
+		if err != nil {
+			return errToolResult("POLYGLOT_JOIN_ERROR", err.Error(), "")
+		}
+		return okToolResult(res, s.guardrails.PII.FenceMCPOutput)
 
 	case "cloudsql_kv_get":
 		if s.kvEngine == nil || !s.kvEngine.Enabled() {

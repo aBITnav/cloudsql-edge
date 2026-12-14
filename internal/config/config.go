@@ -211,9 +211,10 @@ type DocStoreConfig struct {
 	BearerToken         string        `yaml:"bearer_token"`
 	TenantField         string        `yaml:"tenant_field"` // mandatory server-side injected field (default: "tenant_id")
 	EnforceTenantFilter bool          `yaml:"enforce_tenant_filter"`
-	AllowedCollections  []string      `yaml:"allowed_collections"`
-	ReadOnly            bool          `yaml:"read_only"`
-	MaxLimit            int           `yaml:"max_limit"`
+	AllowedCollections    []string      `yaml:"allowed_collections"`
+	ReadOnly              bool          `yaml:"read_only"`
+	RequireApprovalWrites bool          `yaml:"require_approval_writes"` // 2-phase approval for update/delete
+	MaxLimit              int           `yaml:"max_limit"`
 	Timeout             time.Duration `yaml:"timeout"`
 }
 
@@ -398,7 +399,15 @@ type JWKSProviderConfig struct {
 	ClaimMapping    map[string]string `yaml:"claim_mapping"` // e.g. {"tid": "tenant_id", "custom:tenant_id": "tenant_id"}
 }
 
-// AuthConfig configures edge token signing, Google OIDC, IAP, multi-cloud JWKS, OAuth 2.1 metadata, secret rotation, and static API keys.
+// JITConfig configures zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit).
+type JITConfig struct {
+	Enabled         bool          `yaml:"enabled"`
+	DefaultTTL      time.Duration `yaml:"default_ttl"`
+	MaxTTL          time.Duration `yaml:"max_ttl"`
+	RequireTicketID bool          `yaml:"require_ticket_id"`
+}
+
+// AuthConfig configures edge token signing, Google OIDC, IAP, multi-cloud JWKS, OAuth 2.1 metadata, secret rotation, JIT tokens, and static API keys.
 type AuthConfig struct {
 	AllowInsecureDev bool                 `yaml:"allow_insecure_dev"`
 	Issuer           string               `yaml:"issuer"`
@@ -408,6 +417,7 @@ type AuthConfig struct {
 	JWKSProviders    []JWKSProviderConfig `yaml:"jwks_providers"`
 	OAuth21          OAuth21Config        `yaml:"oauth21"`
 	SecretRotation   SecretRotationConfig `yaml:"secret_rotation"`
+	JIT              JITConfig            `yaml:"jit"`
 	APIKeys          []StaticAPIKeyCfg    `yaml:"api_keys"`
 }
 
@@ -510,7 +520,19 @@ type PIIConfig struct {
 	Columns        []ColumnPolicy `yaml:"columns"`
 }
 
-// GuardrailCfg enforces query safety, row bounds, cost gates, PII policies, and rate limits.
+// TripwireConfig configures the Behavioral Anomaly & Data-Exfiltration Agent Firewall.
+type TripwireConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	Window              time.Duration `yaml:"window"`                // sliding window (default: 60s)
+	MaxGuardrailDenials int           `yaml:"max_guardrail_denials"` // trip after N blocked calls in window (default: 3)
+	MaxPIIRedactions    int           `yaml:"max_pii_redactions"`    // trip after N redacted PII cells in window (default: 250)
+	MaxRowsExtracted    int64         `yaml:"max_rows_extracted"`    // trip after N rows extracted in window (default: 50000)
+	Action              string        `yaml:"action"`                // "quarantine" (403) | "downgrade_readonly"
+	QuarantineTTL       time.Duration `yaml:"quarantine_ttl"`        // default: 15m
+	AlertWebhookURL     string        `yaml:"alert_webhook_url"`
+}
+
+// GuardrailCfg enforces query safety, row bounds, cost gates, PII policies, behavioral tripwire, and rate limits.
 type GuardrailCfg struct {
 	DefaultMaxRows      int            `yaml:"default_max_rows"`
 	HardMaxRows         int            `yaml:"hard_max_rows"`
@@ -529,6 +551,7 @@ type GuardrailCfg struct {
 	ABACRules             []ABACRule        `yaml:"abac_rules"`   // Policy-as-code & change windows
 	Bulkhead              BulkheadConfig    `yaml:"bulkhead"`     // Per-tenant concurrency bulkheads & load shedding
 	PlanMonitor           PlanMonitorConfig `yaml:"plan_monitor"` // Baseline EXPLAIN plan drift monitor
+	Tripwire              TripwireConfig    `yaml:"tripwire"`     // Behavioral anomaly & exfiltration agent firewall
 }
 
 // TxConfig configures interactive HTTP transactions.
@@ -690,6 +713,11 @@ func Default() Config {
 			OIDC: OIDCConfig{
 				DefaultScopes:   []string{"query:read", "query:write", "tx", "mcp"},
 				DefaultReadOnly: false,
+			},
+			JIT: JITConfig{
+				Enabled:    true,
+				DefaultTTL: 5 * time.Minute,
+				MaxTTL:     1 * time.Hour,
 			},
 		},
 		Guardrails: GuardrailCfg{

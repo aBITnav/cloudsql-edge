@@ -11,6 +11,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	sqladmin "google.golang.org/api/sqladmin/v1"
 )
 
@@ -157,7 +158,24 @@ func NewRunner(cfg config.MigrationsConfig, verifier BackupVerifier) *Runner {
 				},
 			}
 		} else {
-			verifier = CloudSQLAdminBackupVerifier{}
+			switch cfg.Provider {
+			case config.ProviderAWS:
+				creds, _ := multicloud.ResolveAWSCredentials(context.Background(), multicloud.AWSCredentials{}, nil)
+				verifier = &AWSRDSBackupVerifier{
+					Region:       cfg.AWSRegion,
+					DBIdentifier: cfg.AWSDBIdentifier,
+					Creds:        creds,
+				}
+			case config.ProviderAzure:
+				verifier = &AzureFlexibleServerBackupVerifier{
+					SubscriptionID: cfg.AzureSubscriptionID,
+					ResourceGroup:  cfg.AzureResourceGroup,
+					ServerName:     cfg.AzureServerName,
+					TokenProvider:  multicloud.NewAzureEntraTokenProvider(multicloud.AzureEntraConfig{Resource: multicloud.AzureARMResource}, nil),
+				}
+			default:
+				verifier = CloudSQLAdminBackupVerifier{}
+			}
 		}
 	}
 	return &Runner{cfg: cfg, verifier: verifier}

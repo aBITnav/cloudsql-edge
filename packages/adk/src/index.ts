@@ -108,6 +108,22 @@ export class CloudSQLEdgeToolset {
         parameters: { type: "object", properties: { group_by: { type: "string", enum: ["tenant", "principal", "workflow"] } } },
         execute: (a) => this.client.finopsReport((a.group_by as "tenant" | "principal" | "workflow") ?? "tenant"),
       },
+      {
+        name: "polyglot_join",
+        description: "Run one read-only SQL query and enrich each row from Redis/Valkey KV and/or Firestore/MongoDB DocStore.",
+        parameters: { type: "object", properties: { sql: { type: "string" }, kv_joins: { type: "array" }, doc_joins: { type: "array" } }, required: ["sql"] },
+        execute: (a) => this.client.polyglotJoin({
+          sql: String(a.sql),
+          kvJoins: a.kv_joins as Array<{ key_template: string; target_field: string; parse_json?: boolean }> | undefined,
+          docJoins: a.doc_joins as Array<{ collection: string; foreign_field?: string; sql_field?: string; target_field: string; limit_per_row?: number }> | undefined,
+        }),
+      },
+      {
+        name: "rls_audit",
+        description: "Audit multi-tenant tables for missing Row-Level Security policies and get remediation DDL.",
+        parameters: { type: "object", properties: {} },
+        execute: () => this.client.rlsAudit(),
+      },
     ];
 
     const writeNames = new Set(["kv_set", "doc_insert"]);

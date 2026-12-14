@@ -181,6 +181,7 @@ type Authenticator struct {
 	oidcVal  OIDCValidator
 	iapVal   *IAPVerifier
 	jwksVals []*JWKSVerifier
+	jit      *jitStore
 	nowFunc  func() time.Time
 }
 
@@ -204,6 +205,7 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 		oidcVal:  oidcVal,
 		iapVal:   iapVal,
 		jwksVals: jwksVals,
+		jit:      newJITStore(),
 		nowFunc:  time.Now,
 	}
 	for _, k := range cfg.SigningKeys {
@@ -516,6 +518,12 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 		got := strings.TrimRight(strings.TrimSpace(claims.Audience), "/")
 		if expected != "" && got != expected {
 			return Principal{}, ErrInvalidAudience
+		}
+	}
+
+	if a.jit != nil {
+		if err := a.jit.consume(claims.TokenID, a.nowFunc().UTC()); err != nil {
+			return Principal{}, err
 		}
 	}
 

@@ -691,6 +691,48 @@ export class CloudSQLEdgeClient {
     }, { retryable: true });
   }
 
+  /** Audit multi-tenant tables for missing Row-Level Security policies & get remediation DDL. */
+  async rlsAudit(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/schema/rls-audit", undefined, { retryable: true });
+  }
+
+  /** Compare live schema & RLS posture against the stored golden baseline. */
+  async schemaDrift(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/schema/drift", undefined, { retryable: true });
+  }
+
+  /** Execute a read-only SQL query and enrich every row with tenant-scoped Redis/KV and/or DocStore lookups in one call. */
+  async polyglotJoin(req: {
+    sql: string;
+    params?: unknown[];
+    maxRows?: number;
+    kvJoins?: Array<{ key_template: string; target_field: string; parse_json?: boolean }>;
+    docJoins?: Array<{ collection: string; foreign_field?: string; sql_field?: string; target_field: string; limit_per_row?: number }>;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/polyglot/join", {
+      sql: req.sql,
+      ...(req.params ? { params: req.params } : {}),
+      ...(req.maxRows !== undefined ? { max_rows: req.maxRows } : {}),
+      ...(req.kvJoins ? { kv_joins: req.kvJoins } : {}),
+      ...(req.docJoins ? { doc_joins: req.docJoins } : {}),
+    });
+  }
+
+  /** Compute deterministic statistical summaries plus Vega-Lite v5 & Mermaid chart specs from query rows. */
+  async summarizeRows(rows: Record<string, unknown>[], sampleSize = 5): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/results/summarize", { rows, sample_size: sampleSize });
+  }
+
+  /** Mint a time-boxed, ticket-bound, optionally single-use JIT break-glass token (requires admin scope). */
+  async mintJITToken(req: { sub: string; ticket_id?: string; reason?: string; ttl_seconds?: number; max_uses?: number; scopes?: string[]; attributes?: Record<string, string> }): Promise<{ token: string; record: Record<string, unknown> }> {
+    return this.request("POST", "/v1/tokens/jit", req);
+  }
+
+  /** Inspect Behavioral Anomaly & Data-Exfiltration Tripwire status (requires admin scope). */
+  async tripwireStatus(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/security/tripwire", undefined, { retryable: true });
+  }
+
   /** Reject a pending mutation proposal. */
   async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
     return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});

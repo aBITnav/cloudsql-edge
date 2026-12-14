@@ -127,6 +127,56 @@ class TestZeroCLIEmbeddedADKAndMultiCloud(unittest.TestCase):
             # FinOps attribution recorded embedded queries
             finops = agent.call_tool("finops_report", group_by="tenant")
             self.assertGreaterEqual(len(finops["buckets"]), 1)
+
+            # Self-healing safe_query (auto-repairs ';', adds LIMIT 100, builds Vega-Lite + Mermaid charts!)
+            sq = agent.call_tool("safe_query", sql="SELECT status, total_cents FROM orders;")
+            self.assertTrue(sq["repaired"])
+            self.assertIn("LIMIT 100", sq["executed_sql"])
+            self.assertIn("vega_lite_spec", sq["summary"])
+            self.assertIn("xychart-beta", sq["summary"]["mermaid_chart"])
+
+            # Column typo suggestion in safe_query
+            with self.assertRaises(ValueError) as col_err:
+                edge.safe_query("SELECT emial FROM users")
+            self.assertIn("email", str(col_err.exception))
+
+            # Cross-Engine Polyglot Join (SQL + Redis/KV + DocStore in 1 call!)
+            pj = agent.call_tool(
+                "polyglot_join",
+                sql="SELECT id, name, email FROM users",
+                kv_joins=[{"key_template": "session:u{id}", "target_field": "redis_session", "parse_json": True}],
+                doc_joins=[{"collection": "tickets", "target_field": "tickets"}],
+            )
+            self.assertEqual(pj["row_count"], 2)
+            self.assertGreaterEqual(pj["kv_lookups"], 2)
+            self.assertEqual(pj["rows"][0]["redis_session"]["ssn"], "[REDACTED]")
+
+            # Embedded RLS Audit
+            rls = agent.call_tool("rls_audit")
+            self.assertTrue(rls["passed"])
+            self.assertGreaterEqual(rls["tenant_tables"], 2)
+        finally:
+            edge.close()
+
+    def test_embedded_behavioral_tripwire_quarantine(self) -> None:
+        edge = CloudSQLEdge.embedded(
+            engine="sqlite",
+            dsn=":memory:",
+            tripwire_enabled=True,
+            tripwire_max_denials=2,
+        )
+        try:
+            with self.assertRaises(GuardrailViolationError):
+                edge.query("DROP TABLE users", principal="rogue-py-agent")
+            with self.assertRaises(GuardrailViolationError):
+                edge.query("DELETE FROM users", principal="rogue-py-agent")
+            # 3rd call (even valid SELECT!) must be quarantined!
+            with self.assertRaises(GuardrailViolationError) as q_ctx:
+                edge.query("SELECT id FROM users", principal="rogue-py-agent")
+            self.assertEqual(q_ctx.exception.code, "AGENT_QUARANTINED")
+            self.assertEqual(len(edge.tripwire_status()["quarantined"]), 1)
+            self.assertTrue(edge.tripwire_unblock("rogue-py-agent"))
+            self.assertEqual(edge.query("SELECT id FROM users", principal="rogue-py-agent")["row_count"], 2)
         finally:
             edge.close()
 
