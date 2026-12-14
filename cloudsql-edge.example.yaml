@@ -103,8 +103,8 @@ guardrails:
   abac_rules:
     - name: "no_weekend_writes_for_agents"
       effect: deny
-      expression: "channel == 'mcp' && kind == 'write' && weekday_utc >= 6"
-      reason: "Autonomous agent writes are frozen during weekend change windows (UTC)."
+      when: "channel == 'mcp' && kind == 'write' && weekday_utc >= 6"
+      message: "Autonomous agent writes are frozen during weekend change windows (UTC)."
   pii:
     enabled: true
     apply_to_http: false
@@ -174,7 +174,7 @@ metrics_layer:
       description: "Verified count of active users in the caller's tenant"
       sql: "SELECT COUNT(*) AS active_users FROM users WHERE tenant_id = $1 AND active = true"
       dimensions: ["tenant_id"]
-      time_grain: "day"
+      default_time_grain: "day"
       params:
         - name: "tenant_id"
           type: "string"
@@ -197,25 +197,25 @@ realtime:
 
 rest:
   enabled: true
-  default_limit: 50
-  max_limit: 500
   entities:
     - name: "users"
       table: "users"
-      id_column: "id"
+      primary_key: "id"
       columns: ["id", "email", "name", "active", "role"]
-      writable_columns: ["name", "active"]
-      allowed_methods: ["GET", "PATCH"]
+      writable_fields: ["name", "active"]
+      allow_methods: ["GET", "PATCH"]
+      default_limit: 50
+      max_limit: 500
 
 audit:
-  capacity: 2000
+  enabled: true
+  max_events: 2000
   sink_path: "" # Optional local JSONL file path
   webhook_url: "" # Optional SIEM / BigQuery / Splunk async HTTP collector URL
 
 tracing:
   enabled: true
   service_name: "cloudsql-edge"
-  sample_ratio: 1.0
 
 mcp:
   enabled: true

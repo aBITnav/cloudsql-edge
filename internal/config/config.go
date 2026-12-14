@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -547,7 +548,9 @@ func Load(path string) (Config, error) {
 			return Config{}, fmt.Errorf("read config %q: %w", path, err)
 		}
 		expanded := os.ExpandEnv(string(raw))
-		if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
+		dec := yaml.NewDecoder(strings.NewReader(expanded))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 			return Config{}, fmt.Errorf("parse config %q: %w", path, err)
 		}
 	}

@@ -1330,8 +1330,8 @@ func (s *Server) middlewareChain(next http.Handler) http.Handler {
 		if origin := r.Header.Get("Origin"); origin != "" && s.isOriginAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CloudSQL-Edge-Token, X-Request-Id, traceparent")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CloudSQL-Edge-Token, X-CloudSQL-Database, X-CloudSQL-Bookmark, X-Request-Id, traceparent")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Max-Age", "3600")
 		}
 		if r.Method == http.MethodOptions {

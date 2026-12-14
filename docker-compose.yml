@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: devpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./examples/local-compose/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d appdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  cloudsql-edge:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      CLOUDSQL_EDGE_CONFIG: /etc/cloudsql-edge/config.yaml
+      CLOUDSQL_EDGE_SIGNING_SECRET: "0123456789abcdef0123456789abcdef"
+      CLOUDSQL_DIRECT_DSN: "postgres://postgres:devpassword@postgres:5432/appdb?sslmode=disable"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./examples/local-compose/cloudsql-edge.yaml:/etc/cloudsql-edge/config.yaml:ro

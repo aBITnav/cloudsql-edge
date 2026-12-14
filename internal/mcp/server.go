@@ -541,6 +541,22 @@ func (s *Server) listTools() []toolDefinition {
 			},
 		)
 	}
+	if s.approvals != nil {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_revert_approval",
+			Description: "Execute the compensating revert_sql for an approved mutation (1-click post-approval rollback; requires approve scope).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"approval_id": map[string]any{"type": "string", "description": "Approval ID (appr_...) to revert"},
+					"reason":      map[string]any{"type": "string", "description": "Audit reason for reverting"},
+				},
+				"required":             []string{"approval_id"},
+				"additionalProperties": false,
+			},
+			Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
+		})
+	}
 
 	// Append operator-configured declarative tools (hiding claim-injected authenticated params from LLM schema!).
 	for _, spec := range s.cfg.Tools {
@@ -877,6 +893,20 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 			return errToolResult("SANDBOX_ERROR", err.Error(), "")
 		}
 		return okToolResult(inst, false)
+
+	case "cloudsql_revert_approval":
+		if s.approvals == nil {
+			return errToolResult("APPROVALS_DISABLED", "approvals store is not enabled", "")
+		}
+		if !principal.HasScope(auth.ScopeApprove) {
+			return errToolResult("FORBIDDEN", "reverting an approved mutation requires the 'approve' scope", "Mint or use a reviewer token with scope 'approve'.")
+		}
+		id, _ := p.Arguments["approval_id"].(string)
+		prop, err := s.approvals.Revert(qCtx, id, principal.Subject, "", nil, s.engine, s.cfg.DefaultMaxRows)
+		if err != nil {
+			return errToolResult("REVERT_FAILED", err.Error(), "Ensure the proposal was approved and defines revert_sql.")
+		}
+		return okToolResult(prop, false)
 	}
 
 	// Declarative custom tools (with Authenticated Parameters & optional 2-Phase Human Approval!)
