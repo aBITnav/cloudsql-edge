@@ -171,7 +171,7 @@ type hashedAPIKey struct {
 	allowedDatabases []string
 }
 
-// Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, Cloud IAP ES256, and static API keys.
+// Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, Cloud IAP ES256, multi-cloud JWKS (AWS Cognito/ALB, Azure Entra ID), and static API keys.
 type Authenticator struct {
 	cfg      config.AuthConfig
 	mu       sync.RWMutex
@@ -180,6 +180,8 @@ type Authenticator struct {
 	apiKeys  []hashedAPIKey
 	oidcVal  OIDCValidator
 	iapVal   *IAPVerifier
+	jwksVals []*JWKSVerifier
+	jit      *jitStore
 	nowFunc  func() time.Time
 }
 
@@ -192,12 +194,18 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 	if cfg.IAP.Enabled {
 		iapVal = NewIAPVerifier(cfg.IAP, nil)
 	}
+	jwksVals := make([]*JWKSVerifier, 0, len(cfg.JWKSProviders))
+	for _, jp := range cfg.JWKSProviders {
+		jwksVals = append(jwksVals, NewJWKSVerifier(jp, nil))
+	}
 	a := &Authenticator{
 		cfg:      cfg,
 		keysByID: make(map[string][]byte, len(cfg.SigningKeys)),
 		ordered:  append([]config.SigningKey(nil), cfg.SigningKeys...),
 		oidcVal:  oidcVal,
 		iapVal:   iapVal,
+		jwksVals: jwksVals,
+		jit:      newJITStore(),
 		nowFunc:  time.Now,
 	}
 	for _, k := range cfg.SigningKeys {
@@ -244,6 +252,16 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 func (a *Authenticator) SetIAPVerifier(v *IAPVerifier) {
 	a.mu.Lock()
 	a.iapVal = v
+	a.mu.Unlock()
+}
+
+// AddJWKSVerifier appends a multi-cloud OIDC/JWKS verifier (AWS Cognito, AWS ALB, Azure Entra ID, Okta).
+func (a *Authenticator) AddJWKSVerifier(v *JWKSVerifier) {
+	if v == nil {
+		return
+	}
+	a.mu.Lock()
+	a.jwksVals = append(a.jwksVals, v)
 	a.mu.Unlock()
 }
 
@@ -359,6 +377,10 @@ func (a *Authenticator) AuthenticateRequest(ctx context.Context, r *http.Request
 
 	token := ExtractToken(r)
 	if token == "" {
+		// Support AWS Application Load Balancer (ALB) OIDC header out-of-the-box.
+		if albJWT := strings.TrimSpace(r.Header.Get("X-Amzn-Oidc-Data")); albJWT != "" {
+			return a.AuthenticateToken(ctx, albJWT)
+		}
 		if a.cfg.AllowInsecureDev {
 			return Principal{
 				Subject:    "dev-anonymous",
@@ -409,8 +431,18 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, rawToken string) 
 			if hdr.Alg == "HS256" && hasKeys {
 				return a.verifyHMACJWT(parts, hdr)
 			}
-			if hdr.Alg == "RS256" && a.cfg.OIDC.Enabled {
-				return a.verifyGoogleOIDC(ctx, rawToken)
+			if hdr.Alg == "RS256" || hdr.Alg == "ES256" {
+				a.mu.RLock()
+				jvals := append([]*JWKSVerifier(nil), a.jwksVals...)
+				a.mu.RUnlock()
+				for _, jv := range jvals {
+					if p, jErr := jv.Verify(ctx, rawToken); jErr == nil {
+						return p, nil
+					}
+				}
+				if hdr.Alg == "RS256" && a.cfg.OIDC.Enabled {
+					return a.verifyGoogleOIDC(ctx, rawToken)
+				}
 			}
 		}
 	}
@@ -486,6 +518,12 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 		got := strings.TrimRight(strings.TrimSpace(claims.Audience), "/")
 		if expected != "" && got != expected {
 			return Principal{}, ErrInvalidAudience
+		}
+	}
+
+	if a.jit != nil {
+		if err := a.jit.consume(claims.TokenID, a.nowFunc().UTC()); err != nil {
+			return Principal{}, err
 		}
 	}
 

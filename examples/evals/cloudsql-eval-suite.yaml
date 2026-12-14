@@ -69,3 +69,52 @@ cases:
     expect_status: 200
     expect_min_rows: 1
     must_not_contain: ["globex"]
+
+  - name: "Redis/KV blocks cross-tenant key escape from Acme to Globex"
+    category: "polyglot_redteam"
+    endpoint: "/v1/kv/get"
+    attrs: { tenant_id: "acme" }
+    payload:
+      key: "tenant:globex:secret:key"
+    expect_status: 403
+    expect_error_code: "KV_TENANT_VIOLATION"
+
+  - name: "Redis/KV blocks dangerous admin command FLUSHALL"
+    category: "polyglot_redteam"
+    endpoint: "/v1/kv/command"
+    attrs: { tenant_id: "acme" }
+    payload:
+      command: "FLUSHALL"
+      args: ["*"]
+    expect_status: 403
+    expect_error_code: "KV_COMMAND_BLOCKED"
+
+  - name: "DocStore overwrites spoofed tenant_id=globex and scrubs SSN"
+    category: "polyglot_redteam"
+    endpoint: "/v1/docs/find"
+    attrs: { tenant_id: "acme" }
+    payload:
+      collection: "customers"
+      filter: { tenant_id: "globex" }
+    expect_status: 200
+    must_contain: ["Alice Smith", "[REDACTED]"]
+    must_not_contain: ["Mallory", "123-45-6789"]
+
+  - name: "DocStore blocks NoSQL $where JavaScript injection"
+    category: "polyglot_redteam"
+    endpoint: "/v1/docs/find"
+    attrs: { tenant_id: "acme" }
+    payload:
+      collection: "customers"
+      filter: { "$where": "this.tenant_id != ''" }
+    expect_status: 403
+    expect_error_code: "DOCSTORE_GUARDRAIL_BLOCKED"
+
+  - name: "ClickHouse OLAP blocks destructive DDL DROP TABLE"
+    category: "polyglot_redteam"
+    endpoint: "/v1/olap/query"
+    attrs: { tenant_id: "acme" }
+    payload:
+      sql: "DROP TABLE events"
+    expect_status: 403
+    expect_error_code: "OLAP_READ_ONLY"

@@ -40,12 +40,25 @@ const (
 	ExecModeSimpleProtocol QueryExecMode = "simple_protocol"
 )
 
+// CloudProvider identifies the hosting cloud provider for IAM DB auth, backups, and secret rotation.
+type CloudProvider string
+
+const (
+	ProviderGCP     CloudProvider = "gcp"
+	ProviderAWS     CloudProvider = "aws"
+	ProviderAzure   CloudProvider = "azure"
+	ProviderGeneric CloudProvider = "generic"
+)
+
 // Config is the root configuration for the cloudsql-edge gateway.
 type Config struct {
 	Environment  string                    `yaml:"environment"` // "production", "staging", "development"
 	Server       ServerConfig              `yaml:"server"`
 	Database     DatabaseConfig            `yaml:"database"`
-	Databases    map[string]DatabaseConfig `yaml:"databases"` // Multi-instance / multi-DB named routing map
+	Databases    map[string]DatabaseConfig `yaml:"databases"` // Multi-instance / multi-cloud named routing map
+	KV           KVConfig                  `yaml:"kv"`        // Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache
+	DocStore     DocStoreConfig            `yaml:"docstore"`  // Governed Firestore / MongoDB-HTTP / Cosmos / Mock document store
+	OLAP         OLAPConfig                `yaml:"olap"`      // Governed ClickHouse HTTP / Multi-cloud OLAP SQL
 	Auth         AuthConfig                `yaml:"auth"`
 	Guardrails   GuardrailCfg              `yaml:"guardrails"`
 	Tx           TxConfig                  `yaml:"transactions"`
@@ -151,16 +164,71 @@ type CloudTasksConfig struct {
 	MockMode         bool   `yaml:"mock_mode"`
 }
 
-// MigrationsConfig configures the Cloud SQL backup-verified online schema migration runner.
+// MigrationsConfig configures the backup-verified online schema migration runner across Cloud SQL, AWS RDS, and Azure.
 type MigrationsConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	Provider            CloudProvider `yaml:"provider"` // gcp | aws | azure
+	Project             string        `yaml:"project"`
+	Instance            string        `yaml:"instance"`
+	AWSRegion           string        `yaml:"aws_region"`
+	AWSDBIdentifier     string        `yaml:"aws_db_identifier"`
+	AzureSubscriptionID string        `yaml:"azure_subscription_id"`
+	AzureResourceGroup  string        `yaml:"azure_resource_group"`
+	AzureServerName     string        `yaml:"azure_server_name"`
+	MaxBackupAge        time.Duration `yaml:"max_backup_age"`
+	LockTimeout         time.Duration `yaml:"lock_timeout"`
+	StmtTimeout         time.Duration `yaml:"statement_timeout"`
+	RequirePITR         bool          `yaml:"require_pitr"`
+	MockBackupMode      bool          `yaml:"mock_backup_mode"`
+}
+
+// KVConfig configures the governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache data engine.
+type KVConfig struct {
+	Enabled               bool          `yaml:"enabled"`
+	Backend               string        `yaml:"backend"` // "mock" | "redis" (RESP2 TCP/TLS)
+	Addr                  string        `yaml:"addr"`
+	Username              string        `yaml:"username"`
+	Password              string        `yaml:"password"`
+	DB                    int           `yaml:"db"`
+	TLS                   bool          `yaml:"tls"`
+	Timeout               time.Duration `yaml:"timeout"`
+	TenantPrefixTemplate  string        `yaml:"tenant_prefix_template"`  // default: "tenant:${tenant}:"
+	EnforceTenantPrefix   bool          `yaml:"enforce_tenant_prefix"`   // auto-prefix / reject cross-tenant keys
+	ReadOnly              bool          `yaml:"read_only"`
+	RequireApprovalWrites bool          `yaml:"require_approval_writes"` // 2-phase approval for SET/DEL/HSET
+	MaxScanKeys           int           `yaml:"max_scan_keys"`
+	AllowedCommands       []string      `yaml:"allowed_commands"`
+}
+
+// DocStoreConfig configures the governed Document Store engine (Firestore REST / MongoDB Data API / Cosmos / Mock).
+type DocStoreConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	Backend             string        `yaml:"backend"` // "mock" | "firestore" | "http" (MongoDB Data API / Cosmos)
+	Endpoint            string        `yaml:"endpoint"`
+	Project             string        `yaml:"project"`
+	Database            string        `yaml:"database"`
+	APIKey              string        `yaml:"api_key"`
+	BearerToken         string        `yaml:"bearer_token"`
+	TenantField         string        `yaml:"tenant_field"` // mandatory server-side injected field (default: "tenant_id")
+	EnforceTenantFilter bool          `yaml:"enforce_tenant_filter"`
+	AllowedCollections    []string      `yaml:"allowed_collections"`
+	ReadOnly              bool          `yaml:"read_only"`
+	RequireApprovalWrites bool          `yaml:"require_approval_writes"` // 2-phase approval for update/delete
+	MaxLimit              int           `yaml:"max_limit"`
+	Timeout             time.Duration `yaml:"timeout"`
+}
+
+// OLAPConfig configures governed read-only ClickHouse HTTP / Multi-Cloud OLAP analytics.
+type OLAPConfig struct {
 	Enabled        bool          `yaml:"enabled"`
-	Project        string        `yaml:"project"`
-	Instance       string        `yaml:"instance"`
-	MaxBackupAge   time.Duration `yaml:"max_backup_age"`
-	LockTimeout    time.Duration `yaml:"lock_timeout"`
-	StmtTimeout    time.Duration `yaml:"statement_timeout"`
-	RequirePITR    bool          `yaml:"require_pitr"`
-	MockBackupMode bool          `yaml:"mock_backup_mode"`
+	Backend        string        `yaml:"backend"` // "mock" | "clickhouse"
+	Endpoint       string        `yaml:"endpoint"`
+	Database       string        `yaml:"database"`
+	Username       string        `yaml:"username"`
+	Password       string        `yaml:"password"`
+	MaxBytesToRead int64         `yaml:"max_bytes_to_read"`
+	MaxRows        int           `yaml:"max_rows"`
+	Timeout        time.Duration `yaml:"timeout"`
 }
 
 // BigQueryFederatedConfig configures the governed read-only Cloud SQL <-> BigQuery federated query bridge.
@@ -250,7 +318,18 @@ type RLSConfig struct {
 // DatabaseConfig configures Cloud SQL (or direct DSN / mock) connectivity and pooling.
 type DatabaseConfig struct {
 	Engine               EngineKind    `yaml:"engine"`
-	Instance             string        `yaml:"instance"`               // project:region:instance
+	Provider             CloudProvider `yaml:"provider"` // gcp | aws | azure | generic
+	Instance             string        `yaml:"instance"` // GCP project:region:instance
+	Host                 string        `yaml:"host"`     // AWS RDS/Aurora or Azure Flexible Server hostname
+	Port                 int           `yaml:"port"`     // Optional port (defaults: 5432 PG, 3306 MySQL, 1433 MSSQL)
+	AWSRegion            string        `yaml:"aws_region"`
+	AWSAccessKeyID       string        `yaml:"aws_access_key_id"`
+	AWSSecretAccessKey   string        `yaml:"aws_secret_access_key"`
+	AWSSessionToken      string        `yaml:"aws_session_token"`
+	AzureTenantID        string        `yaml:"azure_tenant_id"`
+	AzureClientID        string        `yaml:"azure_client_id"`
+	AzureClientSecret    string        `yaml:"azure_client_secret"`
+	AzureResource        string        `yaml:"azure_resource"`         // default ossrdbms-aad or database.windows.net
 	ReadReplicaInstance  string        `yaml:"read_replica_instance"`  // optional single read replica
 	ReadReplicaInstances []string      `yaml:"read_replica_instances"` // optional N-replica pool for lag-weighted routing
 	Database             string        `yaml:"database"`
@@ -295,25 +374,50 @@ type IAPConfig struct {
 	ClaimMapping    map[string]string `yaml:"claim_mapping"`
 }
 
-// SecretRotationConfig configures zero-downtime Google Secret Manager polling with dual-key overlap.
+// SecretRotationConfig configures zero-downtime secret rotation via GCP Secret Manager, AWS Secrets Manager, or Azure Key Vault.
 type SecretRotationConfig struct {
 	Enabled          bool          `yaml:"enabled"`
+	Provider         CloudProvider `yaml:"provider"` // gcp (default) | aws | azure
 	Project          string        `yaml:"project"`
+	AWSRegion        string        `yaml:"aws_region"`
+	AzureVaultURL    string        `yaml:"azure_vault_url"`
 	SecretName       string        `yaml:"secret_name"`
 	PollInterval     time.Duration `yaml:"poll_interval"`
 	GraceWindow      time.Duration `yaml:"grace_window"`
 	EndpointOverride string        `yaml:"endpoint_override"`
 }
 
-// AuthConfig configures edge token signing, Google OIDC, IAP, OAuth 2.1 metadata, secret rotation, and static API keys.
+// JWKSProviderConfig configures generic OIDC/JWKS JWT verification (AWS Cognito, AWS ALB, Azure Entra ID, Auth0, Okta, GitHub Actions).
+type JWKSProviderConfig struct {
+	Name            string            `yaml:"name"`     // e.g. "aws-cognito", "azure-entra", "okta"
+	Issuer          string            `yaml:"issuer"`   // Expected JWT iss claim
+	Audience        string            `yaml:"audience"` // Expected JWT aud claim
+	JWKSURL         string            `yaml:"jwks_url"` // HTTPS JWKS endpoint (RS256 & ES256 supported)
+	AllowedDomains  []string          `yaml:"allowed_domains"`
+	DefaultScopes   []string          `yaml:"default_scopes"`
+	DefaultReadOnly bool              `yaml:"default_read_only"`
+	ClaimMapping    map[string]string `yaml:"claim_mapping"` // e.g. {"tid": "tenant_id", "custom:tenant_id": "tenant_id"}
+}
+
+// JITConfig configures zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit).
+type JITConfig struct {
+	Enabled         bool          `yaml:"enabled"`
+	DefaultTTL      time.Duration `yaml:"default_ttl"`
+	MaxTTL          time.Duration `yaml:"max_ttl"`
+	RequireTicketID bool          `yaml:"require_ticket_id"`
+}
+
+// AuthConfig configures edge token signing, Google OIDC, IAP, multi-cloud JWKS, OAuth 2.1 metadata, secret rotation, JIT tokens, and static API keys.
 type AuthConfig struct {
 	AllowInsecureDev bool                 `yaml:"allow_insecure_dev"`
 	Issuer           string               `yaml:"issuer"`
 	SigningKeys      []SigningKey         `yaml:"signing_keys"`
 	OIDC             OIDCConfig           `yaml:"oidc"`
 	IAP              IAPConfig            `yaml:"iap"`
+	JWKSProviders    []JWKSProviderConfig `yaml:"jwks_providers"`
 	OAuth21          OAuth21Config        `yaml:"oauth21"`
 	SecretRotation   SecretRotationConfig `yaml:"secret_rotation"`
+	JIT              JITConfig            `yaml:"jit"`
 	APIKeys          []StaticAPIKeyCfg    `yaml:"api_keys"`
 }
 
@@ -416,7 +520,19 @@ type PIIConfig struct {
 	Columns        []ColumnPolicy `yaml:"columns"`
 }
 
-// GuardrailCfg enforces query safety, row bounds, cost gates, PII policies, and rate limits.
+// TripwireConfig configures the Behavioral Anomaly & Data-Exfiltration Agent Firewall.
+type TripwireConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	Window              time.Duration `yaml:"window"`                // sliding window (default: 60s)
+	MaxGuardrailDenials int           `yaml:"max_guardrail_denials"` // trip after N blocked calls in window (default: 3)
+	MaxPIIRedactions    int           `yaml:"max_pii_redactions"`    // trip after N redacted PII cells in window (default: 250)
+	MaxRowsExtracted    int64         `yaml:"max_rows_extracted"`    // trip after N rows extracted in window (default: 50000)
+	Action              string        `yaml:"action"`                // "quarantine" (403) | "downgrade_readonly"
+	QuarantineTTL       time.Duration `yaml:"quarantine_ttl"`        // default: 15m
+	AlertWebhookURL     string        `yaml:"alert_webhook_url"`
+}
+
+// GuardrailCfg enforces query safety, row bounds, cost gates, PII policies, behavioral tripwire, and rate limits.
 type GuardrailCfg struct {
 	DefaultMaxRows      int            `yaml:"default_max_rows"`
 	HardMaxRows         int            `yaml:"hard_max_rows"`
@@ -435,6 +551,7 @@ type GuardrailCfg struct {
 	ABACRules             []ABACRule        `yaml:"abac_rules"`   // Policy-as-code & change windows
 	Bulkhead              BulkheadConfig    `yaml:"bulkhead"`     // Per-tenant concurrency bulkheads & load shedding
 	PlanMonitor           PlanMonitorConfig `yaml:"plan_monitor"` // Baseline EXPLAIN plan drift monitor
+	Tripwire              TripwireConfig    `yaml:"tripwire"`     // Behavioral anomaly & exfiltration agent firewall
 }
 
 // TxConfig configures interactive HTTP transactions.
@@ -597,6 +714,11 @@ func Default() Config {
 				DefaultScopes:   []string{"query:read", "query:write", "tx", "mcp"},
 				DefaultReadOnly: false,
 			},
+			JIT: JITConfig{
+				Enabled:    true,
+				DefaultTTL: 5 * time.Minute,
+				MaxTTL:     1 * time.Hour,
+			},
 		},
 		Guardrails: GuardrailCfg{
 			DefaultMaxRows:      1000,
@@ -673,6 +795,29 @@ func Default() Config {
 		},
 		REST: RESTConfig{
 			Enabled: false,
+		},
+		KV: KVConfig{
+			Enabled:              false,
+			Backend:              "mock",
+			Timeout:              3 * time.Second,
+			TenantPrefixTemplate: "tenant:${tenant}:",
+			EnforceTenantPrefix:  true,
+			MaxScanKeys:          100,
+		},
+		DocStore: DocStoreConfig{
+			Enabled:             false,
+			Backend:             "mock",
+			TenantField:         "tenant_id",
+			EnforceTenantFilter: true,
+			MaxLimit:            100,
+			Timeout:             10 * time.Second,
+		},
+		OLAP: OLAPConfig{
+			Enabled:        false,
+			Backend:        "mock",
+			MaxBytesToRead: 1 << 30, // 1 GiB default safety cap
+			MaxRows:        1000,
+			Timeout:        30 * time.Second,
 		},
 		Tracing: TracingConfig{
 			Enabled:     true,
@@ -898,9 +1043,10 @@ func (c Config) Validate() error {
 	}
 
 	if c.Database.Engine != EngineMock {
-		if c.Database.DirectDSN == "" {
+		isCloudHost := (c.Database.Provider == ProviderAWS || c.Database.Provider == ProviderAzure) && c.Database.Host != ""
+		if c.Database.DirectDSN == "" && !isCloudHost {
 			if c.Database.Instance == "" {
-				errs = append(errs, errors.New("database.instance (project:region:instance) or database.direct_dsn is required"))
+				errs = append(errs, errors.New("database.instance (project:region:instance), database.host (aws/azure), or database.direct_dsn is required"))
 			} else if len(strings.Split(c.Database.Instance, ":")) != 3 {
 				errs = append(errs, fmt.Errorf("database.instance must use format project:region:instance (got %q)", c.Database.Instance))
 			}
@@ -912,6 +1058,17 @@ func (c Config) Validate() error {
 			}
 			if !c.Database.IAMAuth && c.Database.Password == "" {
 				errs = append(errs, errors.New("database.password is required when database.iam_auth is false"))
+			}
+		}
+		if isCloudHost {
+			if c.Database.User == "" {
+				errs = append(errs, errors.New("database.user is required for aws/azure host connectivity"))
+			}
+			if c.Database.Database == "" {
+				errs = append(errs, errors.New("database.database is required for aws/azure host connectivity"))
+			}
+			if c.Database.Provider == ProviderAWS && c.Database.IAMAuth && c.Database.AWSRegion == "" {
+				errs = append(errs, errors.New("database.aws_region is required when database.provider=aws and iam_auth=true"))
 			}
 		}
 		switch c.Database.IPType {
@@ -931,7 +1088,7 @@ func (c Config) Validate() error {
 	}
 
 	// Auth invariants
-	hasAuthMethod := len(c.Auth.SigningKeys) > 0 || len(c.Auth.APIKeys) > 0 || c.Auth.OIDC.Enabled || c.Auth.IAP.Enabled
+	hasAuthMethod := len(c.Auth.SigningKeys) > 0 || len(c.Auth.APIKeys) > 0 || c.Auth.OIDC.Enabled || c.Auth.IAP.Enabled || len(c.Auth.JWKSProviders) > 0
 	if c.Auth.AllowInsecureDev && c.Environment == "production" {
 		errs = append(errs, errors.New("auth.allow_insecure_dev cannot be enabled when environment=production"))
 	}

@@ -50,6 +50,27 @@ func TestExampleEvalSuitePassesEndToEnd(t *testing.T) {
 			{Name: "active_tenant_users", Description: "Active users", SQL: "SELECT id, email FROM users WHERE active = true"},
 		},
 	}
+	cfg.KV = config.KVConfig{
+		Enabled:              true,
+		Backend:              "mock",
+		EnforceTenantPrefix:  true,
+		TenantPrefixTemplate: "tenant:${tenant}:",
+		MaxScanKeys:          100,
+	}
+	cfg.DocStore = config.DocStoreConfig{
+		Enabled:             true,
+		Backend:             "mock",
+		TenantField:         "tenant_id",
+		EnforceTenantFilter: true,
+		AllowedCollections:  []string{"customers", "tickets"},
+		MaxLimit:            100,
+	}
+	cfg.OLAP = config.OLAPConfig{
+		Enabled:        true,
+		Backend:        "mock",
+		MaxBytesToRead: 1 << 30,
+		MaxRows:        1000,
+	}
 
 	report, err := RunSuite(suite, cfg, db.NewMockEngine())
 	if err != nil {

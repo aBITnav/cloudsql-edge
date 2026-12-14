@@ -20,6 +20,7 @@ server:
 
 database:
   engine: postgres # postgres | mysql | sqlserver | mock
+  provider: gcp # gcp | aws | azure | generic
   instance: "my-gcp-project:us-central1:prod-pg"
   read_replica_instance: "my-gcp-project:us-central1:prod-pg-replica"
   read_replica_instances: [] # Optional multi-replica lag-weighted pool (e.g. ["proj:us-central1:rep-a", "proj:us-central1:rep-b"])
@@ -44,22 +45,62 @@ database:
   max_conn_idle_time: 5m
   connect_timeout: 10s
 
-# Optional additional logical database profiles for multi-instance routing (`database: "analytics"` / `X-CloudSQL-Database`)
+# Optional additional logical database profiles for multi-instance & multi-cloud routing (`database: "aws_aurora"` / `X-CloudSQL-Database`)
 databases: {}
-#  analytics:
+#  aws_aurora:
 #    engine: postgres
-#    instance: "my-gcp-project:us-central1:analytics-pg"
-#    database: "warehouse"
-#    user: "cloudsql-edge-sa@my-gcp-project.iam"
-#    iam_auth: true
-#    ip_type: private
+#    provider: aws
+#    host: "prod-aurora.cluster-xyz.us-east-1.rds.amazonaws.com"
+#    port: 5432
+#    aws_region: "us-east-1"
+#    database: "appdb"
+#    user: "iam_edge_user"
+#    iam_auth: true # Passwordless 15-min AWS SigV4 RDS IAM token via BeforeConnect
+#  azure_pg:
+#    engine: postgres
+#    provider: azure
+#    host: "prod-flex.postgres.database.azure.com"
+#    port: 5432
+#    database: "appdb"
+#    user: "cloudsql-edge-mi"
+#    iam_auth: true # Passwordless Azure Entra ID / Managed Identity token
 #  legacy_erp:
 #    engine: sqlserver
-#    instance: "my-gcp-project:us-central1:erp-mssql"
+#    provider: azure
+#    host: "erp-prod.database.windows.net"
 #    database: "erp"
-#    user: "sqlserver"
-#    password: "${LEGACY_ERP_PASSWORD}"
-#    ip_type: private
+#    iam_auth: true # Passwordless Azure SQL Entra ID access token
+
+# Optional governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache KV engine
+kv:
+  enabled: false
+  backend: mock # mock | redis (RESP2 TCP/TLS)
+  addr: "" # e.g. "10.0.0.5:6379" or "my-cluster.cache.amazonaws.com:6379"
+  tls: false
+  tenant_prefix_template: "tenant:${tenant}:"
+  enforce_tenant_prefix: true # Blocks cross-tenant keys; blocks FLUSHALL/KEYS/CONFIG/EVAL
+  read_only: false
+  require_approval_writes: false # Route SET/DEL through 2-phase human approval when true
+  max_scan_keys: 100
+
+# Optional governed Document Store engine (Firestore REST / MongoDB Data API / Cosmos / Mock)
+docstore:
+  enabled: false
+  backend: mock # mock | firestore | http
+  tenant_field: "tenant_id"
+  enforce_tenant_filter: true # Server-side tenant_id overwrite; blocks $where/$function/$or bypasses
+  allowed_collections: ["customers", "tickets"]
+  require_approval_writes: false # Route update/delete through 2-phase human approval when true
+  max_limit: 100
+
+# Optional governed ClickHouse HTTP / Multi-Cloud OLAP analytics engine
+olap:
+  enabled: false
+  backend: mock # mock | clickhouse
+  endpoint: "" # e.g. "https://clickhouse.internal:8443"
+  database: "analytics"
+  max_bytes_to_read: 1073741824 # 1 GiB
+  max_rows: 1000
 
 auth:
   issuer: "cloudsql-edge"
@@ -90,10 +131,27 @@ auth:
     allowed_domains: ["example.com"]
     default_scopes: ["query:read", "query:write", "mcp"]
   secret_rotation:
-    enabled: false # Zero-downtime Google Secret Manager dual-key polling (or send SIGHUP / POST /v1/admin/reload)
+    enabled: false # Zero-downtime GCP Secret Manager, AWS Secrets Manager, or Azure Key Vault rotation
+    provider: gcp # gcp | aws | azure
     project: "my-gcp-project"
     secret_name: "cloudsql-edge-signing-key"
     poll_interval: 5m
+  jwks_providers: [] # Optional multi-cloud OIDC/JWKS (AWS Cognito, AWS ALB X-Amzn-Oidc-Data, Azure Entra ID, Okta)
+  jit:
+    enabled: true # Zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit)
+    default_ttl: 5m
+    max_ttl: 1h
+    require_ticket_id: true
+  #  - name: "azure-entra"
+  #    issuer: "https://login.microsoftonline.com/<tenant-id>/v2.0"
+  #    audience: "api://cloudsql-edge"
+  #    jwks_url: "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
+  #    default_scopes: ["query:read", "mcp"]
+  #  - name: "aws-cognito"
+  #    issuer: "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_PoolId"
+  #    audience: "<app-client-id>"
+  #    jwks_url: "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_PoolId/.well-known/jwks.json"
+  #    default_scopes: ["query:read", "query:write", "mcp"]
 
 guardrails:
   default_max_rows: 1000
@@ -132,6 +190,14 @@ guardrails:
     enabled: true
     cost_regression_factor: 2.5
     alert_on_seq_scan_regress: true
+  tripwire:
+    enabled: true # Behavioral Anomaly & Data-Exfiltration Agent Firewall
+    window: 60s
+    max_guardrail_denials: 3
+    max_pii_redactions: 250
+    max_rows_extracted: 50000
+    action: quarantine # quarantine (403) | downgrade_readonly
+    quarantine_ttl: 15m
   pii:
     enabled: true
     apply_to_http: false

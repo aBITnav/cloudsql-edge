@@ -1,8 +1,10 @@
-# cloudsql-edge (v3.0)
+# cloudsql-edge (v4.0)
 
-> Enterprise Serverless HTTP Data API, Auto-REST & Auto-GraphQL, Google A2A Data Agent, Agent Memory Bank & ADK Sessions, Postgres CDC + Eventarc, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).
+> Multi-Cloud (Google Cloud SQL, AWS RDS/Aurora, Azure SQL/Postgres) & Polyglot (SQL, Redis/Valkey, Firestore/MongoDB, ClickHouse, BigQuery) Serverless Data API, MCP 2026 & A2A Control Plane, and Zero-CLI Importable Google ADK Library (Python, Go & TypeScript).
 
-## Enterprise & Agentic Highlights (v0.1 – v3.0)
+## Enterprise & Agentic Highlights (v0.1 – v4.0)
+- **Zero-CLI Importable ADK Library (v4.0)**: Import directly without running any CLI binary — Python (`from cloudsql_edge import CloudSQLEdge, CloudSQLEdgeToolset, create_data_agent` with full in-process `CloudSQLEdge.embedded(...)` SQLite/DB-API/Redis/DocStore/OLAP runtime + `ToolContext.state` tenant extraction), Go (`import "github.com/aBITnav/cloudsql-edge/pkg/edge"` & `pkg/adk`), and TypeScript (`@cloudsql/adk`).
+- **Native Multi-Cloud (GCP + AWS + Azure) & Polyglot Engines (v4.0)**: Passwordless AWS RDS/Aurora IAM SigV4 & Azure Entra ID / Managed Identity DB auth, AWS Cognito/ALB & Azure Entra JWKS → RLS, AWS Secrets Manager & Azure Key Vault rotation, AWS RDS & Azure backup verification, **Governed Redis/Valkey KV** (`/v1/kv/*`, `tenant:<id>:*` isolation, blocks `FLUSHALL`/`KEYS`/`EVAL`), **Governed Document Store** (`/v1/docs/*`, server-side `tenant_id` overwrite, blocks `$where`/`$function`/`$or`), and **Governed ClickHouse OLAP** (`/v1/olap/query`).
 - **Google Cloud Agentic Stack (v3.0)**: Native **A2A Protocol** (`/.well-known/agent.json`, `POST /a2a`), tenant-isolated **Agent Memory Bank & ADK Sessions** (`/v1/memory/*`, `/v1/sessions/*`, Python ADK `CloudSQLEdgeSessionService`/`CloudSQLEdgeMemoryService`), **Vector Semantic Cache** (`SEMANTIC_HIT`), **Cloud IAP ES256 → RLS**, **Secret Manager / SIGHUP Zero-Downtime Key Rotation**, **Multi-Read-Replica Lag-Weighted Pool**, **CloudEvents v1.0 / Eventarc & Cloud Tasks**, **Backup-Verified Online Migrations (`migrate`)**, **Federated BigQuery Bridge**, **Agentic FinOps Attribution**, **FK-Ordered Synthetic Seeder & Sandbox Anonymizer**, and **Cloud DLP + Index Advisor**.
 - **MCP 2026 Protocol Leadership (`2026-07-28`)**: OAuth 2.1 Protected Resource Metadata (`/.well-known/oauth-protected-resource`, RFC 9728 + RFC 8707 `aud`), `resources/*` (`cloudsql://schema/{table}`, `cloudsql://metrics/{name}`, `cloudsql://plans/regressions`), curated DBA `prompts/*`, async `tasks/*` (`tasks/create|get|list|cancel`), stateless `Mcp-Method`/`Mcp-Name` headers, and Slack/GitHub/MCP Elicitation approval cards.
 - **Auto-GraphQL, Live Postgres CDC & Governed PG Wire Proxy**: `POST /v1/graphql` (Relay connections + batched FK joins), live Postgres `LISTEN/NOTIFY` → SSE/webhook/PubSub bridge, and `--pg-wire-listen :5432` for governed `psql`/BI access.
@@ -24,6 +26,13 @@
 - `POST /v1/memory`, `POST /v1/memory/search`, `DELETE /v1/memory/{id}`, `/v1/sessions/*` — Agent Memory Bank & ADK Sessions
 - `POST /v1/cloudevents`, `POST /v1/jobs/dispatch`, `POST /v1/migrations/run`, `POST /v1/sandboxes/{id}/anonymize`
 - `POST /v1/federated/query`, `GET /v1/finops/attribution`, `GET /v1/advisors/indexes`, `POST /v1/admin/reload`
+- `POST /v1/kv/{get,set,command}`, `DELETE /v1/kv/delete`, `GET /v1/kv/keys` — Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache
+- `GET /v1/docs/collections`, `POST /v1/docs/{find,insert,update,delete}` — Governed Firestore / MongoDB / Cosmos Document Store
+- `POST /v1/olap/query` — Governed read-only ClickHouse / Multi-Cloud OLAP analytics
+- `GET /v1/schema/rls-audit`, `GET /v1/schema/drift`, `POST /v1/schema/drift/baseline` — RLS Posture Audit & Schema Drift Guard
+- `GET /v1/security/tripwire`, `POST /v1/security/tripwire/unblock` — Behavioral Anomaly & Exfiltration Agent Firewall
+- `POST /v1/tokens/jit`, `GET /v1/tokens/jit`, `DELETE /v1/tokens/jit/{jti}` — Zero-Trust Ephemeral Single-Use Break-Glass Tokens
+- `POST /v1/polyglot/join`, `POST /v1/results/summarize` — Cross-Engine SQL+KV+DocStore Enrichment Join & Adaptive Vega-Lite/Mermaid Summarizer
 - `GET /.well-known/oauth-protected-resource` — MCP 2026 RFC 9728 OAuth 2.1 metadata
 - `GET /v1/plans/regressions` — EXPLAIN baseline plan drift & regression alerts
 - `GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback` — ChatOps & MCP Elicitation approvals

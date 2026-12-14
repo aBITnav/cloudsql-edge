@@ -332,6 +332,118 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Reloaded"}},
 				},
 			},
+			"/v1/kv/get": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvGet",
+					"summary":     "Read a tenant-isolated Redis/Valkey/Memorystore/ElastiCache key with automatic PII redaction",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV value"}},
+				},
+			},
+			"/v1/kv/set": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvSet",
+					"summary":     "Write a tenant-isolated Redis/Valkey key with optional TTL and dry_run preview",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV set result"}},
+				},
+			},
+			"/v1/kv/delete": map[string]any{
+				"delete": map[string]any{
+					"operationId": "kvDelete",
+					"summary":     "Delete a tenant-isolated Redis/Valkey key with dry_run support",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV delete result"}},
+				},
+			},
+			"/v1/kv/keys": map[string]any{
+				"get": map[string]any{
+					"operationId": "kvScan",
+					"summary":     "Bounded tenant-scoped Redis SCAN (never executes global KEYS *)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Tenant-scoped key list"}},
+				},
+			},
+			"/v1/kv/command": map[string]any{
+				"post": map[string]any{
+					"operationId": "kvCommand",
+					"summary":     "Execute an allowlisted Redis/Valkey command with tenant prefix isolation and dangerous-command blocking",
+					"responses":   map[string]any{"200": map[string]any{"description": "KV command result"}},
+				},
+			},
+			"/v1/docs/find": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreFind",
+					"summary":     "Query a Firestore/MongoDB/Cosmos collection with mandatory server-side tenant_id overwrite and NoSQL injection blocking",
+					"responses":   map[string]any{"200": map[string]any{"description": "Matched documents"}},
+				},
+			},
+			"/v1/docs/insert": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreInsert",
+					"summary":     "Insert a tenant-stamped document into an allowlisted collection (supports dry_run)",
+					"responses":   map[string]any{"201": map[string]any{"description": "Insert result"}},
+				},
+			},
+			"/v1/docs/update": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreUpdate",
+					"summary":     "Update tenant-scoped documents (blocks unfiltered updates and tenant_id mutation)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Update result"}},
+				},
+			},
+			"/v1/docs/delete": map[string]any{
+				"post": map[string]any{
+					"operationId": "docstoreDelete",
+					"summary":     "Delete tenant-scoped documents (blocks unfiltered collection wipes)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Delete result"}},
+				},
+			},
+			"/v1/olap/query": map[string]any{
+				"post": map[string]any{
+					"operationId": "olapQuery",
+					"summary":     "Execute a governed read-only ClickHouse / OLAP SQL query with verified tenant_id binding and byte caps",
+					"responses":   map[string]any{"200": map[string]any{"description": "OLAP query rows"}},
+				},
+			},
+			"/v1/schema/rls-audit": map[string]any{
+				"get": map[string]any{
+					"operationId": "auditRLSPosture",
+					"summary":     "Audit multi-tenant tables for missing ENABLE/FORCE ROW LEVEL SECURITY and active pg_policies",
+					"responses":   map[string]any{"200": map[string]any{"description": "RLS posture audit report"}},
+				},
+			},
+			"/v1/schema/drift": map[string]any{
+				"get": map[string]any{
+					"operationId": "detectSchemaDrift",
+					"summary":     "Compare current live schema & RLS posture against the golden baseline snapshot",
+					"responses":   map[string]any{"200": map[string]any{"description": "Schema drift report"}},
+				},
+			},
+			"/v1/security/tripwire": map[string]any{
+				"get": map[string]any{
+					"operationId": "getTripwireStatus",
+					"summary":     "Inspect Behavioral Anomaly & Data-Exfiltration Agent Firewall alerts and quarantined principals",
+					"responses":   map[string]any{"200": map[string]any{"description": "Tripwire status"}},
+				},
+			},
+			"/v1/tokens/jit": map[string]any{
+				"post": map[string]any{
+					"operationId": "mintJITToken",
+					"summary":     "Mint a short-lived, ticket-bound, optionally single-use break-glass JWT (requires admin scope)",
+					"responses":   map[string]any{"201": map[string]any{"description": "Minted JIT token"}},
+				},
+			},
+			"/v1/polyglot/join": map[string]any{
+				"post": map[string]any{
+					"operationId": "polyglotJoin",
+					"summary":     "Execute a governed read-only SQL query and enrich each row from Redis/Valkey KV and/or DocStore in one call",
+					"responses":   map[string]any{"200": map[string]any{"description": "Enriched polyglot rows"}},
+				},
+			},
+			"/v1/results/summarize": map[string]any{
+				"post": map[string]any{
+					"operationId": "summarizeQueryResults",
+					"summary":     "Generate deterministic statistical summaries plus Vega-Lite v5 and Mermaid xychart-beta specs from query rows",
+					"responses":   map[string]any{"200": map[string]any{"description": "Adaptive statistical summary & chart spec"}},
+				},
+			},
 			"/.well-known/oauth-protected-resource": map[string]any{
 				"get": map[string]any{
 					"operationId": "oauthProtectedResourceMetadata",

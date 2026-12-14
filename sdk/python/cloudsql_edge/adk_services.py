@@ -1,16 +1,14 @@
-"""Drop-in Google ADK SessionService & MemoryService adapters backed by cloudsql-edge."""
+"""Drop-in Google ADK SessionService & MemoryService adapters backed by cloudsql-edge (Remote OR Embedded Zero-CLI)."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .client import CloudSQLEdgeClient
-
 
 class CloudSQLEdgeSessionService:
-    """Tenant-isolated Google ADK SessionService persisted over HTTPS via cloudsql-edge."""
+    """Tenant-isolated Google ADK SessionService persisted via remote cloudsql-edge OR embedded zero-CLI runtime."""
 
-    def __init__(self, client: CloudSQLEdgeClient, app_name: str = "cloudsql-agent") -> None:
+    def __init__(self, client: Any, app_name: str = "cloudsql-agent") -> None:
         self._client = client
         self._app_name = app_name
 
@@ -42,9 +40,9 @@ class CloudSQLEdgeSessionService:
 
 
 class CloudSQLEdgeMemoryService:
-    """Tenant-isolated multi-tier Agent Memory Bank adapter for Google ADK & LangGraph."""
+    """Tenant-isolated multi-tier Agent Memory Bank adapter for Google ADK & LangGraph (Remote OR Embedded Zero-CLI)."""
 
-    def __init__(self, client: CloudSQLEdgeClient) -> None:
+    def __init__(self, client: Any) -> None:
         self._client = client
 
     def add_memory(

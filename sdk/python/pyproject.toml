@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloudsql-edge"
-version = "3.0.0"
-description = "Zero-dependency Python client & Google ADK / LangGraph MCP toolset loader for cloudsql-edge."
+version = "4.0.0"
+description = "Zero-CLI importable Google ADK library, multi-cloud (GCP/AWS/Azure) & polyglot (SQL, Redis/Valkey, DocStore, OLAP) data plane client."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
+
+[project.optional-dependencies]
+adk = ["google-adk>=1.0.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]

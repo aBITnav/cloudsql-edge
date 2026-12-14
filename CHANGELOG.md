@@ -2,6 +2,27 @@
 
 All notable changes to `cloudsql-edge` are documented in this file.
 
+## [4.0.0] — Multi-Cloud (AWS/Azure), Polyglot Engines (Redis/DocStore/OLAP) & Zero-CLI Importable ADK
+
+### Added
+- **Zero-CLI Importable Google ADK Library (Python, Go & TypeScript):**
+  - Python `CloudSQLEdge.embedded(...)` (`EmbeddedEdgeRuntime`), `CloudSQLEdgeToolset` (Google ADK `BaseToolset` + `ToolContext.state` extraction), `CloudSQLEdgePlugin`, `create_data_agent`, and pure-Python `generate_aws_rds_iam_token` + `fetch_azure_entra_db_token`.
+  - Go importable `pkg/edge` (`edge.Open`, `edge.OpenEmbeddedMock`) and `pkg/adk` (`adk.NewToolset`) — embed the entire control plane in Go without running a CLI binary.
+  - TypeScript `@cloudsql/adk` (`CloudSQLEdgeToolset`, `createCloudSQLToolset`) and v4.0 polyglot methods on `@cloudsql/edge`.
+- **Native Multi-Cloud Provider Support (GCP + AWS + Azure):**
+  - Pure-Go AWS RDS/Aurora IAM SigV4 token signer (`BeforeConnect`), Azure Entra ID / Managed Identity DB token provider (`postgres`, `mysql`, `sqlserver` `NewAccessTokenConnector`), AWS Cognito / ALB (`X-Amzn-Oidc-Data`) & Azure Entra ID RS256/ES256 JWKS auth (`internal/auth/jwks.go`), AWS Secrets Manager & Azure Key Vault rotation (`internal/multicloud/secrets.go`), and AWS RDS Snapshot + Azure Flexible Server backup verifiers (`internal/migrate/multicloud_backup.go`).
+- **Governed Polyglot Data Plane:**
+  - **Redis / Valkey / Memorystore / ElastiCache / Azure Cache (`internal/kv`, `/v1/kv/*`, `cloudsql_kv_*`):** Mandatory `tenant:<id>:*` prefix isolation, blocked dangerous commands (`FLUSHALL`, `KEYS`, `CONFIG`, `EVAL`), bounded `SCAN`, dry-run preview, PII scrubbing, and RESP2 TCP/TLS + mock backends.
+  - **Document Store — Firestore / MongoDB Data API / Cosmos DB (`internal/docstore`, `/v1/docs/*`, `cloudsql_doc_*`):** Mandatory server-side `tenant_id` overwrite, NoSQL injection blocker (`$where`, `$function`, top-level `$or`), collection allowlist, PII redaction, and dry-run mutations.
+  - **ClickHouse / Multi-Cloud OLAP (`internal/olap`, `/v1/olap/query`, `cloudsql_olap_query`):** Read-only SQL validation, verified `param_tenant_id` injection, byte/row caps, and FinOps attribution.
+- **Enterprise Defense, Polyglot Enrichment & Self-Healing ADK:**
+  - **RLS Posture Audit & Schema Drift Guard (`cloudsql-edge rls-audit`, `GET /v1/schema/rls-audit`, `GET /v1/schema/drift`, `cloudsql_rls_audit`):** Inspects Postgres `pg_class`/`pg_policies` for multi-tenant tables missing `ENABLE`/`FORCE ROW LEVEL SECURITY`, emits copy-pasteable remediation DDL, and tracks structural/RLS schema drift against golden baselines.
+  - **Behavioral Anomaly & Data-Exfiltration Tripwire (`guardrails.tripwire`, `GET /v1/security/tripwire`, `POST /v1/security/tripwire/unblock`):** Automatically quarantines (`403 AGENT_QUARANTINED`) or downgrades to read-only any agent exceeding sliding-window denial, PII-scraping, or row-exfiltration thresholds.
+  - **Zero-Trust Ephemeral JIT Break-Glass Tokens (`POST /v1/tokens/jit`, `DELETE /v1/tokens/jit/{jti}`):** Ticket-bound (`ticket_id`), time-boxed, atomically single-use (`max_uses: 1`) or revocable JWTs (`401 TOKEN_EXHAUSTED_OR_REVOKED`).
+  - **Cross-Engine Polyglot Enrichment Join (`POST /v1/polyglot/join`, `cloudsql_polyglot_join`):** Executes one read-only SQL query and enriches each row from Redis/Valkey KV and/or Firestore/MongoDB DocStore under unified tenant isolation & PII redaction.
+  - **Adaptive Result Summarizer + Vega-Lite/Mermaid Charts (`POST /v1/results/summarize`, `cloudsql_summarize_query`) & Self-Healing SQL Loop (`safe_query` / `adk.Toolset.SafeQuery`):** Auto-fixes trailing `;`, dialect placeholders, unbounded `SELECT`, suggests schema column typos, and synthesizes column distributions + Vega-Lite v5 & Mermaid `xychart-beta` specs.
+  - **Full Multi-Cloud & Polyglot Wiring:** Background secret rotation switches automatically across GCP/AWS/Azure (`internal/multicloud/watcher.go`), `migrate.NewRunner` auto-selects Cloud SQL/AWS RDS/Azure backup verifiers, 2-phase human approvals gate KV & DocStore mutations when enabled, A2A exposes `kv_inspector`/`docstore_researcher`/`olap_analyst` skills, and `cloudsql-edge eval` red-teams SQL + Redis + DocStore + OLAP (12/12 cases).
+
 ## [3.0.0] — Google Cloud Agentic & Enterprise Infrastructure Platform
 
 ### Added
