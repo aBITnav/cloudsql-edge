@@ -217,13 +217,27 @@ func TestF2_DryRunAndTwoPhaseApprovalWorkflow(t *testing.T) {
 		t.Fatalf("expected pending_approval, got %+v", sc)
 	}
 	approvalID := sc["approval_id"].(string)
+	approvalToken, _ := sc["approval_token"].(string)
+	if !strings.HasPrefix(approvalToken, "cse_apr_v1.") {
+		t.Fatalf("expected signed approval_token in pending_approval response, got %+v", sc)
+	}
 
-	// Operator lists approvals and approves it.
+	// Operator lists approvals.
 	rec, list := h.doJSON(t, http.MethodGet, "/v1/approvals?status=pending", acmeTok, nil)
 	if rec.Code != http.StatusOK || int(list["count"].(float64)) != 1 {
 		t.Fatalf("expected 1 pending approval, got %d %+v", rec.Code, list)
 	}
-	rec, approved := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, nil)
+	// Passing a tampered approval_token must be rejected with 403 INVALID_APPROVAL_TOKEN.
+	rec, badTok := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, map[string]any{
+		"approval_token": approvalToken + "tampered",
+	})
+	if rec.Code != http.StatusForbidden || badTok["error"].(map[string]any)["code"] != "INVALID_APPROVAL_TOKEN" {
+		t.Fatalf("expected 403 INVALID_APPROVAL_TOKEN for tampered token, got %d %+v", rec.Code, badTok)
+	}
+	// Passing the authentic signed approval_token succeeds and executes the mutation once.
+	rec, approved := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, map[string]any{
+		"approval_token": approvalToken,
+	})
 	if rec.Code != http.StatusOK || approved["status"] != "approved" {
 		t.Fatalf("expected approval execution success, got %d %+v", rec.Code, approved)
 	}

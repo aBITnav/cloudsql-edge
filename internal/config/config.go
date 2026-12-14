@@ -201,10 +201,14 @@ type WSConfig struct {
 
 // ApprovalsConfig configures 2-phase human-in-the-loop approvals for agent mutations.
 type ApprovalsConfig struct {
-	Enabled    bool          `yaml:"enabled"`
-	TTL        time.Duration `yaml:"ttl"`
-	MaxPending int           `yaml:"max_pending"`
-	WebhookURL string        `yaml:"webhook_url"`
+	Enabled            bool          `yaml:"enabled"`
+	Backend            string        `yaml:"backend"`              // "memory" (default for mock/dev) | "database" (multi-replica Cloud SQL)
+	TableName          string        `yaml:"table_name"`           // default: "_cloudsql_edge_approvals"
+	RequireSignedToken bool          `yaml:"require_signed_token"` // verify HMAC-SHA256 approval_token on approve
+	SigningSecret      string        `yaml:"signing_secret"`       // optional override; defaults to first auth.signing_keys secret
+	TTL                time.Duration `yaml:"ttl"`
+	MaxPending         int           `yaml:"max_pending"`
+	WebhookURL         string        `yaml:"webhook_url"`
 }
 
 // CacheConfig configures the regional SWR read-through query cache with singleflight coalescing.
@@ -354,9 +358,12 @@ func Default() Config {
 			IdleTimeout: 5 * time.Minute,
 		},
 		Approvals: ApprovalsConfig{
-			Enabled:    true,
-			TTL:        15 * time.Minute,
-			MaxPending: 256,
+			Enabled:            true,
+			Backend:            "memory",
+			TableName:          "_cloudsql_edge_approvals",
+			RequireSignedToken: false,
+			TTL:                15 * time.Minute,
+			MaxPending:         256,
 		},
 		Cache: CacheConfig{
 			Enabled:    true,
@@ -650,6 +657,16 @@ func (c Config) Validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("guardrails.pii.columns[%d].action must be deny, mask, or hash (got %q)", i, col.Action))
 		}
+	}
+
+	// Approvals validation
+	switch strings.ToLower(strings.TrimSpace(c.Approvals.Backend)) {
+	case "", "memory", "database":
+	default:
+		errs = append(errs, fmt.Errorf("approvals.backend must be memory or database (got %q)", c.Approvals.Backend))
+	}
+	if c.Approvals.TableName != "" && !isSafeSQLIdentifier(c.Approvals.TableName) {
+		errs = append(errs, fmt.Errorf("approvals.table_name %q is not a valid SQL identifier", c.Approvals.TableName))
 	}
 
 	// Vector collections validation

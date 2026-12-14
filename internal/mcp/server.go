@@ -765,17 +765,21 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		if n := s.redactor.RedactResult(preview, true); n > 0 {
 			s.metrics.ObservePIIRedacted(n)
 		}
-		prop, err := s.approvals.Propose(principal.Subject, spec.Name, spec.SQL, bindParams, sessionVars, preview)
+		prop, err := s.approvals.Propose(qCtx, principal.Subject, spec.Name, spec.SQL, bindParams, sessionVars, preview)
 		if err != nil {
 			return errToolResult("APPROVAL_ERROR", err.Error(), "Verify approvals.enabled=true and pending approval capacity.")
 		}
-		return okToolResult(map[string]any{
+		respPayload := map[string]any{
 			"status":          "pending_approval",
 			"approval_id":     prop.ID,
 			"expires_at":      prop.ExpiresAt.Format(time.RFC3339),
 			"dry_run_preview": preview,
 			"hint":            fmt.Sprintf("Mutation was dry-run and rolled back. Ask an operator to approve via POST /v1/approvals/%s/approve.", prop.ID),
-		}, false)
+		}
+		if prop.ApprovalToken != "" {
+			respPayload["approval_token"] = prop.ApprovalToken
+		}
+		return okToolResult(respPayload, false)
 	}
 
 	readOnly := spec.ReadOnly || s.guardrails.ReadOnlyGlobal || principal.ReadOnly

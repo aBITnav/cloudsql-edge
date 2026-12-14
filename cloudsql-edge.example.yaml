@@ -103,6 +103,9 @@ websocket:
 
 approvals:
   enabled: true
+  backend: database # "database" (multi-replica Cloud SQL table) | "memory" (local/dev)
+  table_name: "_cloudsql_edge_approvals"
+  require_signed_token: true # Verify HMAC-SHA256 approval_token + SQL digest on approve
   ttl: 15m
   max_pending: 256
   webhook_url: "" # Optional Slack/PagerDuty/Teams webhook for human-in-the-loop approvals
