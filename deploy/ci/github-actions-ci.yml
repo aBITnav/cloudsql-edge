@@ -49,6 +49,17 @@ jobs:
       - name: Run SDK unit tests
         run: pnpm --filter @cloudsql/edge test
 
+  python:
+    name: Python ADK / LangGraph SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python SDK unittest suite
+        run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+
   docker:
     name: Distroless Container Build
     runs-on: ubuntu-latest

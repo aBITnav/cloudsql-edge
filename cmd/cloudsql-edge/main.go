@@ -21,6 +21,25 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 )
 
+type kvFlag map[string]string
+
+func (k kvFlag) String() string {
+	var parts []string
+	for key, val := range k {
+		parts = append(parts, key+"="+val)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (k kvFlag) Set(val string) error {
+	parts := strings.SplitN(val, "=", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+		return fmt.Errorf("expected key=value, got %q", val)
+	}
+	k[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "cloudsql-edge: %v\n", err)
@@ -37,6 +56,10 @@ func run(args []string) error {
 		return runServe(args[1:])
 	case "token":
 		return runToken(args[1:])
+	case "codegen":
+		return runCodegen(args[1:])
+	case "init":
+		return runInit(args[1:])
 	case "validate-config":
 		return runValidateConfig(args[1:])
 	case "version", "--version", "-v":
@@ -60,13 +83,13 @@ func runServe(args []string) error {
 	addrOverride := fs.String("addr", "", "Override HTTP listen address (e.g. :8080)")
 	engineOverride := fs.String("engine", "", "Override database engine (postgres, mysql, mock)")
 	insecureDev := fs.Bool("allow-insecure-dev", false, "Allow unauthenticated local dev access (non-production only)")
+	enableStudio := fs.Bool("studio", false, "Enable embedded /studio browser UI (non-production only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		// Allow flag overrides when CLI flags flip engine=mock or allow-insecure-dev for quick local startup.
 		if *engineOverride != "" || *insecureDev {
 			cfg = config.Default()
 			if *engineOverride != "" {
@@ -75,6 +98,10 @@ func runServe(args []string) error {
 			if *insecureDev {
 				cfg.Environment = "development"
 				cfg.Auth.AllowInsecureDev = true
+			}
+			if *enableStudio {
+				cfg.Environment = "development"
+				cfg.Server.EnableStudio = true
 			}
 			if *addrOverride != "" {
 				cfg.Server.Addr = *addrOverride
@@ -95,6 +122,9 @@ func runServe(args []string) error {
 		if *insecureDev {
 			cfg.Environment = "development"
 			cfg.Auth.AllowInsecureDev = true
+		}
+		if *enableStudio {
+			cfg.Server.EnableStudio = true
 		}
 		if err := cfg.Validate(); err != nil {
 			return err
@@ -135,8 +165,10 @@ func runServe(args []string) error {
 			"dialect", engine.Dialect(),
 			"version", version.Version,
 			"mcp_enabled", cfg.MCP.Enabled,
-			"tx_enabled", cfg.Tx.Enabled,
-			"ws_enabled", cfg.WebSocket.Enabled,
+			"rls_enabled", cfg.Database.RLS.Enabled,
+			"cost_gate", cfg.Guardrails.CostGate.Enabled,
+			"pii_redaction", cfg.Guardrails.PII.Enabled,
+			"studio_enabled", cfg.Server.EnableStudio && cfg.Environment != "production",
 		)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -181,6 +213,8 @@ func runToken(args []string) error {
 		maxRows := fs.Int("max-rows", 0, "Optional per-token max rows cap")
 		timeoutMS := fs.Int("timeout-ms", 0, "Optional per-token statement timeout cap in ms")
 		asJSON := fs.Bool("json", false, "Print structured JSON output")
+		attrs := make(kvFlag)
+		fs.Var(attrs, "attr", "Repeatable signed RLS/auth claim attribute (e.g. --attr tenant_id=acme)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -202,14 +236,15 @@ func runToken(args []string) error {
 		}
 		now := time.Now().UTC()
 		claims := auth.Claims{
-			Issuer:    *issuer,
-			Subject:   *sub,
-			IssuedAt:  now.Unix(),
-			ExpiresAt: now.Add(*ttl).Unix(),
-			Scopes:    scopes,
-			ReadOnly:  *readOnly,
-			MaxRows:   *maxRows,
-			TimeoutMS: *timeoutMS,
+			Issuer:     *issuer,
+			Subject:    *sub,
+			IssuedAt:   now.Unix(),
+			ExpiresAt:  now.Add(*ttl).Unix(),
+			Scopes:     scopes,
+			ReadOnly:   *readOnly,
+			MaxRows:    *maxRows,
+			TimeoutMS:  *timeoutMS,
+			Attributes: map[string]string(attrs),
 		}
 		tok, err := a.MintToken(*kid, claims)
 		if err != nil {
@@ -222,6 +257,7 @@ func runToken(args []string) error {
 				"kid":        *kid,
 				"scopes":     claims.Scopes,
 				"read_only":  claims.ReadOnly,
+				"attrs":      claims.Attributes,
 				"expires_at": time.Unix(claims.ExpiresAt, 0).UTC().Format(time.RFC3339),
 			}, "", "  ")
 			fmt.Println(string(b))
@@ -270,8 +306,8 @@ func runValidateConfig(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("OK: configuration valid (env=%s engine=%s addr=%s mcp=%v tx=%v ws=%v)\n",
-		cfg.Environment, cfg.Database.Engine, cfg.Server.Addr, cfg.MCP.Enabled, cfg.Tx.Enabled, cfg.WebSocket.Enabled)
+	fmt.Printf("OK: configuration valid (env=%s engine=%s addr=%s rls=%v cost_gate=%v pii=%v mcp=%v)\n",
+		cfg.Environment, cfg.Database.Engine, cfg.Server.Addr, cfg.Database.RLS.Enabled, cfg.Guardrails.CostGate.Enabled, cfg.Guardrails.PII.Enabled, cfg.MCP.Enabled)
 	return nil
 }
 
@@ -295,12 +331,14 @@ func newLogger(cfg config.LoggingConfig) *slog.Logger {
 }
 
 func printUsage() {
-	fmt.Print(`cloudsql-edge — Enterprise Serverless HTTP Data API & MCP Gateway for Google Cloud SQL
+	fmt.Print(`cloudsql-edge — Enterprise Serverless HTTP Data API & Agentic MCP Control Plane for Google Cloud SQL
 
 Usage:
-  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|mock] [--allow-insecure-dev]
-  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--scopes query:read,query:write,tx,mcp] [--read-only] [--ttl 24h] [--json]
+  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|mock] [--allow-insecure-dev] [--studio]
+  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--scopes ...] [--attr tenant_id=acme] [--read-only] [--ttl 24h] [--json]
   cloudsql-edge token verify --secret <32+ chars> --token <jwt>
+  cloudsql-edge codegen --config <yaml> [--out src/cloudsql-rpc.ts]
+  cloudsql-edge init --client <antigravity|cursor|claude|gemini-cli> --url <gateway-url> [--secret <32+ chars>] [--out-dir .]
   cloudsql-edge validate-config --config <path>
   cloudsql-edge version
 `)

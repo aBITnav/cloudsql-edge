@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
-	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,12 +16,21 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 )
 
+type mockDoc struct {
+	ID        int64
+	TenantID  string
+	Content   string
+	Category  string
+	Embedding []float64
+}
+
 // MockEngine is a deterministic, thread-safe in-memory database engine for local development,
 // CI testing, and offline AI agent experimentation without live GCP credentials.
 type MockEngine struct {
 	mu           sync.RWMutex
 	users        []map[string]any
 	orders       []map[string]any
+	docs         []mockDoc
 	nextUserID   int64
 	hasReplica   bool
 	dialRawHook  func(ctx context.Context) (net.Conn, error)
@@ -28,35 +38,45 @@ type MockEngine struct {
 	queryCounter int64
 }
 
-// NewMockEngine constructs a MockEngine pre-seeded with realistic users & orders data.
+// NewMockEngine constructs a MockEngine pre-seeded with multi-tenant users, orders, and vector docs.
 func NewMockEngine() *MockEngine {
 	return &MockEngine{
 		hasReplica: true,
 		nextUserID: 4,
 		users: []map[string]any{
-			{"id": int64(1), "email": "alice@example.com", "name": "Alice Chen", "active": true, "role": "admin"},
-			{"id": int64(2), "email": "bob@example.com", "name": "Bob Patel", "active": true, "role": "developer"},
-			{"id": int64(3), "email": "carol@example.com", "name": "Carol Gomez", "active": false, "role": "viewer"},
+			{"id": int64(1), "tenant_id": "acme", "email": "alice@example.com", "name": "Alice Chen", "ssn": "123-45-6789", "active": true, "role": "admin"},
+			{"id": int64(2), "tenant_id": "acme", "email": "bob@example.com", "name": "Bob Patel", "ssn": "987-65-4321", "active": true, "role": "developer"},
+			{"id": int64(3), "tenant_id": "globex", "email": "carol@globex.com", "name": "Carol Gomez", "ssn": "555-00-1234", "active": false, "role": "viewer"},
 		},
 		orders: []map[string]any{
-			{"id": int64(101), "user_id": int64(1), "total_cents": int64(4900), "status": "paid"},
-			{"id": int64(102), "user_id": int64(2), "total_cents": int64(12500), "status": "pending"},
+			{"id": int64(101), "tenant_id": "acme", "user_id": int64(1), "total_cents": int64(4900), "status": "paid"},
+			{"id": int64(102), "tenant_id": "acme", "user_id": int64(2), "total_cents": int64(12500), "status": "pending"},
+			{"id": int64(103), "tenant_id": "globex", "user_id": int64(3), "total_cents": int64(8900), "status": "paid"},
+		},
+		docs: []mockDoc{
+			{ID: 1, TenantID: "acme", Category: "billing", Content: "Acme invoice refund policy allows 30-day refunds.", Embedding: []float64{0.9, 0.1, 0.0}},
+			{ID: 2, TenantID: "acme", Category: "security", Content: "Acme enforces Cloud SQL IAM auth and Private IP.", Embedding: []float64{0.1, 0.9, 0.0}},
+			{ID: 3, TenantID: "globex", Category: "billing", Content: "Globex confidential pricing sheet and refund policy.", Embedding: []float64{0.95, 0.05, 0.0}},
 		},
 	}
 }
 
-// SetDialRawHook overrides DialRaw for WebSocket wire-tunnel unit tests.
 func (m *MockEngine) SetDialRawHook(fn func(ctx context.Context) (net.Conn, error)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dialRawHook = fn
 }
 
-// SetPingError injects a readiness failure for healthcheck tests.
 func (m *MockEngine) SetPingError(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pingErr = err
+}
+
+func (m *MockEngine) QueryCount() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.queryCounter
 }
 
 func (m *MockEngine) Dialect() config.EngineKind { return config.EngineMock }
@@ -91,6 +111,25 @@ func (m *MockEngine) Query(ctx context.Context, query string, params []any, opts
 	return m.execLocked(&m.users, &m.orders, &m.nextUserID, query, params, opts)
 }
 
+func (m *MockEngine) DryRun(ctx context.Context, query string, params []any, opts QueryOptions) (*QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	usersCopy := cloneRows(m.users)
+	ordersCopy := cloneRows(m.orders)
+	nextIDCopy := m.nextUserID
+	m.mu.RUnlock()
+
+	res, err := m.execLocked(&usersCopy, &ordersCopy, &nextIDCopy, query, params, opts)
+	if err != nil {
+		return nil, err
+	}
+	res.DryRun = true
+	res.RolledBack = true
+	return res, nil
+}
+
 func (m *MockEngine) BeginTx(ctx context.Context, opts TxOptions) (Tx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -102,24 +141,26 @@ func (m *MockEngine) BeginTx(ctx context.Context, opts TxOptions) (Tx, error) {
 		target = TargetReplica
 	}
 	return &mockTx{
-		parent:     m,
-		readOnly:   opts.ReadOnly,
-		target:     target,
-		usersSnap:  cloneRows(m.users),
-		ordersSnap: cloneRows(m.orders),
-		nextUserID: m.nextUserID,
+		parent:      m,
+		readOnly:    opts.ReadOnly,
+		target:      target,
+		sessionVars: maps.Clone(opts.SessionVars),
+		usersSnap:   cloneRows(m.users),
+		ordersSnap:  cloneRows(m.orders),
+		nextUserID:  m.nextUserID,
 	}, nil
 }
 
 type mockTx struct {
-	mu         sync.Mutex
-	parent     *MockEngine
-	readOnly   bool
-	target     QueryTarget
-	usersSnap  []map[string]any
-	ordersSnap []map[string]any
-	nextUserID int64
-	done       bool
+	mu          sync.Mutex
+	parent      *MockEngine
+	readOnly    bool
+	target      QueryTarget
+	sessionVars map[string]string
+	usersSnap   []map[string]any
+	ordersSnap  []map[string]any
+	nextUserID  int64
+	done        bool
 }
 
 func (t *mockTx) Query(ctx context.Context, query string, params []any, opts QueryOptions) (*QueryResult, error) {
@@ -134,6 +175,9 @@ func (t *mockTx) Query(ctx context.Context, query string, params []any, opts Que
 	opts.Target = t.target
 	if t.readOnly {
 		opts.ReadOnlyTx = true
+	}
+	if len(opts.SessionVars) == 0 && len(t.sessionVars) > 0 {
+		opts.SessionVars = t.sessionVars
 	}
 	return t.parent.execLocked(&t.usersSnap, &t.ordersSnap, &t.nextUserID, query, params, opts)
 }
@@ -175,49 +219,64 @@ func (m *MockEngine) execLocked(
 	if target == "" {
 		target = TargetPrimary
 	}
+	tenantFilter := opts.SessionVars["app.current_tenant"]
 	upper := strings.ToUpper(strings.TrimSpace(query))
 
-	// Simulated error trigger for error-handling tests.
 	if strings.Contains(upper, "RAISE_ERROR") {
 		return nil, errors.New("mock database error: simulated constraint failure")
 	}
 
-	// EXPLAIN support
+	// EXPLAIN support (includes EXPENSIVE_SCAN trigger to deterministically test the Cost Gate!)
 	if strings.HasPrefix(upper, "EXPLAIN") {
 		cols := []Column{{Name: "QUERY PLAN", DatabaseType: "json", OID: 114}}
-		plan := fmt.Sprintf(`[{"Plan":{"Node Type":"Seq Scan","Relation Name":"users","Plan Rows":%d,"Startup Cost":0.00,"Total Cost":1.05}}]`, len(*users))
+		plan := fmt.Sprintf(`[{"Plan":{"Node Type":"Index Scan","Relation Name":"users","Plan Rows":%d,"Startup Cost":0.00,"Total Cost":1.05}}]`, len(*users))
+		if strings.Contains(upper, "EXPENSIVE_SCAN") || strings.Contains(upper, "CROSS JOIN") {
+			plan = `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":1500000,"Startup Cost":0.00,"Total Cost":125000.50}}]`
+		}
 		return buildMockResult(cols, []map[string]any{{"QUERY PLAN": plan}}, 0, opts, target, start, "EXPLAIN"), nil
 	}
 
-	// SELECT 1 / health-style queries
 	if upper == "SELECT 1" || strings.HasPrefix(upper, "SELECT 1 ") {
 		cols := []Column{{Name: "ok", DatabaseType: "int4", OID: 23}}
 		return buildMockResult(cols, []map[string]any{{"ok": int64(1)}}, 0, opts, target, start, "SELECT 1"), nil
 	}
 
-	// SELECT FROM users
 	if strings.HasPrefix(upper, "SELECT") && strings.Contains(upper, "USERS") {
 		cols := []Column{
 			{Name: "id", DatabaseType: "int8", OID: 20},
+			{Name: "tenant_id", DatabaseType: "text", OID: 25},
 			{Name: "email", DatabaseType: "text", OID: 25},
 			{Name: "name", DatabaseType: "text", OID: 25},
+			{Name: "ssn", DatabaseType: "text", OID: 25},
 			{Name: "active", DatabaseType: "bool", OID: 16},
 			{Name: "role", DatabaseType: "text", OID: 25},
 		}
 		matched := make([]map[string]any, 0, len(*users))
 		for _, u := range *users {
-			if strings.Contains(upper, "WHERE") && len(params) > 0 {
-				if strings.Contains(upper, "ACTIVE") {
+			if tenantFilter != "" && fmt.Sprint(u["tenant_id"]) != tenantFilter {
+				continue
+			}
+			if idx := strings.Index(upper, "WHERE"); idx >= 0 && len(params) > 0 {
+				whereClause := upper[idx:]
+				if strings.Contains(whereClause, "TENANT_ID") && strings.Contains(whereClause, "EMAIL") && len(params) >= 2 {
+					if fmt.Sprint(u["tenant_id"]) != fmt.Sprint(params[0]) || fmt.Sprint(u["email"]) != fmt.Sprint(params[1]) {
+						continue
+					}
+				} else if strings.Contains(whereClause, "TENANT_ID") {
+					if fmt.Sprint(u["tenant_id"]) != fmt.Sprint(params[0]) {
+						continue
+					}
+				} else if strings.Contains(whereClause, "ACTIVE") {
 					wantBool, ok := params[0].(bool)
 					if ok && u["active"] != wantBool {
 						continue
 					}
-				} else if strings.Contains(upper, "ID") {
-					if !sameInt(u["id"], params[0]) {
+				} else if strings.Contains(whereClause, "EMAIL") {
+					if fmt.Sprint(u["email"]) != fmt.Sprint(params[0]) {
 						continue
 					}
-				} else if strings.Contains(upper, "EMAIL") {
-					if fmt.Sprint(u["email"]) != fmt.Sprint(params[0]) {
+				} else if strings.Contains(whereClause, "ID") {
+					if !sameInt(u["id"], params[0]) {
 						continue
 					}
 				}
@@ -227,16 +286,19 @@ func (m *MockEngine) execLocked(
 		return buildMockResult(cols, matched, 0, opts, target, start, fmt.Sprintf("SELECT %d", len(matched))), nil
 	}
 
-	// SELECT FROM orders
 	if strings.HasPrefix(upper, "SELECT") && strings.Contains(upper, "ORDERS") {
 		cols := []Column{
 			{Name: "id", DatabaseType: "int8", OID: 20},
+			{Name: "tenant_id", DatabaseType: "text", OID: 25},
 			{Name: "user_id", DatabaseType: "int8", OID: 20},
 			{Name: "total_cents", DatabaseType: "int8", OID: 20},
 			{Name: "status", DatabaseType: "text", OID: 25},
 		}
 		matched := make([]map[string]any, 0, len(*orders))
 		for _, o := range *orders {
+			if tenantFilter != "" && fmt.Sprint(o["tenant_id"]) != tenantFilter {
+				continue
+			}
 			if strings.Contains(upper, "WHERE") && len(params) > 0 {
 				if strings.Contains(upper, "USER_ID") && !sameInt(o["user_id"], params[0]) {
 					continue
@@ -250,7 +312,6 @@ func (m *MockEngine) execLocked(
 		return buildMockResult(cols, matched, 0, opts, target, start, fmt.Sprintf("SELECT %d", len(matched))), nil
 	}
 
-	// INSERT INTO users (email, name, active, role) VALUES ($1, $2, ...)
 	if strings.HasPrefix(upper, "INSERT") && strings.Contains(upper, "USERS") {
 		if opts.ReadOnlyTx {
 			return nil, errors.New("cannot execute INSERT in a read-only transaction")
@@ -259,6 +320,10 @@ func (m *MockEngine) execLocked(
 		name := "New User"
 		active := true
 		role := "developer"
+		tenant := tenantFilter
+		if tenant == "" {
+			tenant = "acme"
+		}
 		if len(params) >= 1 && params[0] != nil {
 			email = fmt.Sprint(params[0])
 		}
@@ -275,7 +340,7 @@ func (m *MockEngine) execLocked(
 		}
 		id := *nextUserID
 		*nextUserID++
-		row := map[string]any{"id": id, "email": email, "name": name, "active": active, "role": role}
+		row := map[string]any{"id": id, "tenant_id": tenant, "email": email, "name": name, "ssn": "", "active": active, "role": role}
 		*users = append(*users, row)
 
 		if strings.Contains(upper, "RETURNING") {
@@ -289,25 +354,37 @@ func (m *MockEngine) execLocked(
 		return buildMockResult([]Column{}, nil, 1, opts, TargetPrimary, start, "INSERT 0 1"), nil
 	}
 
-	// UPDATE users
 	if strings.HasPrefix(upper, "UPDATE") && strings.Contains(upper, "USERS") {
 		if opts.ReadOnlyTx {
 			return nil, errors.New("cannot execute UPDATE in a read-only transaction")
 		}
 		var affected int64
+		var updated []map[string]any
 		for _, u := range *users {
+			if tenantFilter != "" && fmt.Sprint(u["tenant_id"]) != tenantFilter {
+				continue
+			}
 			if len(params) >= 2 && sameInt(u["id"], params[1]) {
 				u["name"] = fmt.Sprint(params[0])
 				affected++
+				updated = append(updated, maps.Clone(u))
 			} else if len(params) == 1 {
 				u["active"] = params[0]
 				affected++
+				updated = append(updated, maps.Clone(u))
 			}
+		}
+		if strings.Contains(upper, "RETURNING") {
+			cols := []Column{
+				{Name: "id", DatabaseType: "int8", OID: 20},
+				{Name: "name", DatabaseType: "text", OID: 25},
+				{Name: "active", DatabaseType: "bool", OID: 16},
+			}
+			return buildMockResult(cols, updated, affected, opts, TargetPrimary, start, fmt.Sprintf("UPDATE %d", affected)), nil
 		}
 		return buildMockResult([]Column{}, nil, affected, opts, TargetPrimary, start, fmt.Sprintf("UPDATE %d", affected)), nil
 	}
 
-	// DELETE FROM users
 	if strings.HasPrefix(upper, "DELETE") && strings.Contains(upper, "USERS") {
 		if opts.ReadOnlyTx {
 			return nil, errors.New("cannot execute DELETE in a read-only transaction")
@@ -315,6 +392,10 @@ func (m *MockEngine) execLocked(
 		var affected int64
 		kept := make([]map[string]any, 0, len(*users))
 		for _, u := range *users {
+			if tenantFilter != "" && fmt.Sprint(u["tenant_id"]) != tenantFilter {
+				kept = append(kept, u)
+				continue
+			}
 			if len(params) >= 1 && sameInt(u["id"], params[0]) {
 				affected++
 				continue
@@ -325,7 +406,6 @@ func (m *MockEngine) execLocked(
 		return buildMockResult([]Column{}, nil, affected, opts, TargetPrimary, start, fmt.Sprintf("DELETE %d", affected)), nil
 	}
 
-	// Generic fallback for any other SELECT (e.g. SELECT $1 AS val)
 	if strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") {
 		cols := []Column{{Name: "result", DatabaseType: "text", OID: 25}}
 		val := any("ok")
@@ -381,8 +461,9 @@ func (m *MockEngine) SchemaOverview(_ context.Context) ([]SchemaTable, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return []SchemaTable{
-		{Schema: "public", Name: "users", Type: "BASE TABLE", EstimatedRows: int64(len(m.users)), Comment: "Application users"},
-		{Schema: "public", Name: "orders", Type: "BASE TABLE", EstimatedRows: int64(len(m.orders)), Comment: "Customer orders"},
+		{Schema: "public", Name: "users", Type: "BASE TABLE", EstimatedRows: int64(len(m.users)), Comment: "Application users with tenant_id RLS"},
+		{Schema: "public", Name: "orders", Type: "BASE TABLE", EstimatedRows: int64(len(m.orders)), Comment: "Customer billing orders"},
+		{Schema: "public", Name: "documents", Type: "BASE TABLE", EstimatedRows: int64(len(m.docs)), Comment: "Tenant-scoped pgvector knowledge base"},
 	}, nil
 }
 
@@ -397,21 +478,132 @@ func (m *MockEngine) DescribeTable(_ context.Context, schema, table string) ([]S
 	case "users":
 		return []SchemaColumn{
 			{Name: "id", DataType: "bigint", IsNullable: false, IsPrimaryKey: true},
+			{Name: "tenant_id", DataType: "text", IsNullable: false},
 			{Name: "email", DataType: "text", IsNullable: false},
 			{Name: "name", DataType: "text", IsNullable: false},
+			{Name: "ssn", DataType: "text", IsNullable: true},
 			{Name: "active", DataType: "boolean", IsNullable: false, DefaultValue: "true"},
 			{Name: "role", DataType: "text", IsNullable: false, DefaultValue: "'viewer'"},
 		}, nil
 	case "orders":
 		return []SchemaColumn{
 			{Name: "id", DataType: "bigint", IsNullable: false, IsPrimaryKey: true},
+			{Name: "tenant_id", DataType: "text", IsNullable: false},
 			{Name: "user_id", DataType: "bigint", IsNullable: false},
 			{Name: "total_cents", DataType: "bigint", IsNullable: false},
 			{Name: "status", DataType: "text", IsNullable: false},
 		}, nil
+	case "documents":
+		return []SchemaColumn{
+			{Name: "id", DataType: "bigint", IsNullable: false, IsPrimaryKey: true},
+			{Name: "tenant_id", DataType: "text", IsNullable: false},
+			{Name: "category", DataType: "text", IsNullable: false},
+			{Name: "content", DataType: "text", IsNullable: false},
+			{Name: "embedding", DataType: "vector(3)", IsNullable: false},
+		}, nil
 	default:
 		return nil, fmt.Errorf("table %q.%q not found", schema, table)
 	}
+}
+
+func (m *MockEngine) ForeignKeys(_ context.Context) ([]ForeignKey, error) {
+	return []ForeignKey{
+		{
+			ConstraintName: "orders_user_id_fkey",
+			SourceSchema:   "public",
+			SourceTable:    "orders",
+			SourceColumn:   "user_id",
+			TargetSchema:   "public",
+			TargetTable:    "users",
+			TargetColumn:   "id",
+		},
+	}, nil
+}
+
+func (m *MockEngine) SlowQueries(_ context.Context, limit int) ([]SlowQueryDigest, error) {
+	all := []SlowQueryDigest{
+		{Query: "SELECT * FROM orders WHERE status = $1 ORDER BY id DESC", Calls: 4120, MeanMS: 48.2, TotalMS: 198584.0, Rows: 82400, HitPercent: 94.2},
+		{Query: "SELECT * FROM users WHERE email = $1", Calls: 18500, MeanMS: 1.4, TotalMS: 25900.0, Rows: 18500, HitPercent: 99.8},
+	}
+	if limit > 0 && limit < len(all) {
+		return all[:limit], nil
+	}
+	return all, nil
+}
+
+func (m *MockEngine) HealthAdvisors(_ context.Context) ([]AdvisorFinding, error) {
+	return []AdvisorFinding{
+		{
+			Category:       "performance",
+			Severity:       "medium",
+			Code:           "UNINDEXED_FOREIGN_KEY",
+			Object:         "public.orders(user_id)",
+			Title:          "Foreign key column lacks supporting index",
+			Detail:         "Foreign key orders.user_id -> users.id has no covering btree index.",
+			Recommendation: "CREATE INDEX CONCURRENTLY idx_orders_user_id ON public.orders(user_id);",
+		},
+	}, nil
+}
+
+func (m *MockEngine) VectorSearch(_ context.Context, col config.VectorCollectionConfig, req VectorSearchRequest) ([]VectorMatch, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(req.Embedding) == 0 {
+		return nil, errors.New("embedding must not be empty")
+	}
+	if col.Dimensions > 0 && len(req.Embedding) != col.Dimensions {
+		return nil, fmt.Errorf("embedding dimension mismatch: got %d, expected %d", len(req.Embedding), col.Dimensions)
+	}
+	tenantFilter := req.SessionVars["app.current_tenant"]
+	topK := req.TopK
+	if topK <= 0 {
+		topK = 10
+	}
+
+	var matches []VectorMatch
+	for _, d := range m.docs {
+		if tenantFilter != "" && d.TenantID != tenantFilter {
+			continue
+		}
+		if cat, ok := req.Filter["category"]; ok && fmt.Sprint(cat) != d.Category {
+			continue
+		}
+		sim := cosineSimilarity(req.Embedding, d.Embedding)
+		if req.HybridQuery != "" && strings.Contains(strings.ToLower(d.Content), strings.ToLower(req.HybridQuery)) {
+			sim = 0.7*sim + 0.3
+		}
+		matches = append(matches, VectorMatch{
+			ID:      d.ID,
+			Content: d.Content,
+			Score:   math.Round(sim*10000) / 10000,
+			Metadata: map[string]any{
+				"tenant_id": d.TenantID,
+				"category":  d.Category,
+			},
+		})
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].Score > matches[j].Score })
+	if len(matches) > topK {
+		matches = matches[:topK]
+	}
+	return matches, nil
+}
+
+func cosineSimilarity(a, b []float64) float64 {
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	var dot, normA, normB float64
+	for i := 0; i < n; i++ {
+		dot += a[i] * b[i]
+		normA += a[i] * a[i]
+		normB += b[i] * b[i]
+	}
+	if normA == 0 || normB == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
 func (m *MockEngine) DialRaw(ctx context.Context) (net.Conn, error) {
@@ -421,7 +613,6 @@ func (m *MockEngine) DialRaw(ctx context.Context) (net.Conn, error) {
 	if hook != nil {
 		return hook(ctx)
 	}
-	// Default echo pipe for offline WS testing.
 	client, server := net.Pipe()
 	go func() {
 		defer server.Close()
@@ -458,6 +649,3 @@ func toInt64(v any) any {
 		return v
 	}
 }
-
-// Unused helper guard for slices package consistency if extended later.
-var _ = slices.Clone[[]int]

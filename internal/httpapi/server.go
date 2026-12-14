@@ -11,33 +11,44 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aBITnav/cloudsql-edge/internal/approvals"
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
+	"github.com/aBITnav/cloudsql-edge/internal/cache"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/schema"
+	"github.com/aBITnav/cloudsql-edge/internal/studio"
 	"github.com/aBITnav/cloudsql-edge/internal/tx"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 	"github.com/aBITnav/cloudsql-edge/internal/ws"
 	"github.com/google/uuid"
 )
 
-// Server wires together HTTP endpoints, auth, guardrails, DB engine, TX manager, WS tunnel, and MCP.
+// Server wires together HTTP endpoints, auth, guardrails, RLS, SWR cache, approvals,
+// semantic schema index, pgvector RAG, advisors, DB engine, TX manager, WS tunnel, and MCP.
 type Server struct {
-	cfg     config.Config
-	engine  db.Engine
-	auth    *auth.Authenticator
-	txMgr   *tx.Manager
-	wsTun   *ws.Tunnel
-	mcpSrv  *mcp.Server
-	metrics *observability.Registry
-	limiter *PrincipalRateLimiter
-	logger  *slog.Logger
-	mux     *http.ServeMux
+	cfg       config.Config
+	engine    db.Engine
+	auth      *auth.Authenticator
+	txMgr     *tx.Manager
+	wsTun     *ws.Tunnel
+	mcpSrv    *mcp.Server
+	schemaIdx *schema.Index
+	redactor  *guardrails.Redactor
+	approvals *approvals.Store
+	swrCache  *cache.SWRCache
+	vecCols   map[string]config.VectorCollectionConfig
+	metrics   *observability.Registry
+	limiter   *PrincipalRateLimiter
+	logger    *slog.Logger
+	mux       *http.ServeMux
 }
 
 // NewServer constructs a fully wired HTTP API gateway.
@@ -53,20 +64,34 @@ func NewServer(
 	metrics := observability.NewRegistry()
 	txMgr := tx.NewManager(cfg.Tx, engine)
 	wsTun := ws.NewTunnel(cfg.WebSocket, engine, logger)
-	mcpSrv := mcp.NewServer(cfg.MCP, cfg.Guardrails, engine, metrics)
+	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
+	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
+	approvalStore := approvals.NewStore(cfg.Approvals)
+	swrCache := cache.NewSWRCache(cfg.Cache)
+	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, metrics)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
+	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
+	for _, vc := range cfg.Vector.Collections {
+		vecCols[vc.Name] = vc
+	}
+
 	s := &Server{
-		cfg:     cfg,
-		engine:  engine,
-		auth:    authenticator,
-		txMgr:   txMgr,
-		wsTun:   wsTun,
-		mcpSrv:  mcpSrv,
-		metrics: metrics,
-		limiter: limiter,
-		logger:  logger,
-		mux:     http.NewServeMux(),
+		cfg:       cfg,
+		engine:    engine,
+		auth:      authenticator,
+		txMgr:     txMgr,
+		wsTun:     wsTun,
+		mcpSrv:    mcpSrv,
+		schemaIdx: schemaIdx,
+		redactor:  redactor,
+		approvals: approvalStore,
+		swrCache:  swrCache,
+		vecCols:   vecCols,
+		metrics:   metrics,
+		limiter:   limiter,
+		logger:    logger,
+		mux:       http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -93,6 +118,9 @@ func (s *Server) registerRoutes() {
 	if s.cfg.Server.EnableLLMsTxt {
 		s.mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 	}
+	if s.cfg.Server.EnableStudio && s.cfg.Environment != "production" {
+		s.mux.HandleFunc("GET /studio", studio.ServeHTTP)
+	}
 
 	// Authenticated Data API routes
 	s.mux.Handle("POST /v1/query", s.requireAuth(auth.ScopeQueryRead, s.handleQuery))
@@ -106,26 +134,54 @@ func (s *Server) registerRoutes() {
 
 	if s.cfg.Server.EnableSchemaAPI {
 		s.mux.Handle("GET /v1/schema", s.requireAuth(auth.ScopeQueryRead, s.handleSchemaOverview))
+		s.mux.Handle("GET /v1/schema/search", s.requireAuth(auth.ScopeQueryRead, s.handleSchemaSearch))
 		s.mux.Handle("GET /v1/schema/{table}", s.requireAuth(auth.ScopeQueryRead, s.handleSchemaDescribe))
+	}
+
+	// F6: RLS-scoped pgvector hybrid search
+	if s.cfg.Vector.Enabled {
+		s.mux.Handle("POST /v1/vector/search", s.requireAuth(auth.ScopeQueryRead, s.handleVectorSearch))
+	}
+
+	// F7: Live DB slow queries & health advisors
+	s.mux.Handle("GET /v1/advisors", s.requireAuth(auth.ScopeQueryRead, s.handleAdvisors))
+
+	// F8: Regional SWR Cache tag invalidation
+	s.mux.Handle("POST /v1/cache/invalidate", s.requireAuth(auth.ScopeQueryWrite, s.handleCacheInvalidate))
+
+	// F2: 2-Phase Human-in-the-Loop Approvals API
+	if s.cfg.Approvals.Enabled {
+		s.mux.Handle("GET /v1/approvals", s.requireAuth(auth.ScopeApprove, s.handleApprovalsList))
+		s.mux.Handle("POST /v1/approvals/{id}/approve", s.requireAuth(auth.ScopeApprove, s.handleApprovalApprove))
+		s.mux.Handle("POST /v1/approvals/{id}/reject", s.requireAuth(auth.ScopeApprove, s.handleApprovalReject))
 	}
 
 	// Authenticated WebSocket wire tunnel
 	s.mux.Handle("GET /v1/ws", s.requireAuth(auth.ScopeWS, s.wsTun.ServeHTTP))
 
-	// Native MCP endpoint (GET metadata is authenticated if MCP requires auth; POST requires mcp scope)
+	// Native MCP endpoint
 	s.mux.Handle("GET /mcp", s.requireAuth(auth.ScopeMCP, s.mcpSrv.ServeHTTP))
 	s.mux.Handle("POST /mcp", s.requireAuth(auth.ScopeMCP, s.mcpSrv.ServeHTTP))
 }
 
 // --- Request & Response DTOs ---
 
+type cacheDirective struct {
+	TTLMS int      `json:"ttl_ms,omitempty"`
+	SWRMS int      `json:"swr_ms,omitempty"`
+	Tags  []string `json:"tags,omitempty"`
+}
+
 type queryRequest struct {
-	SQL       string `json:"sql"`
-	Params    []any  `json:"params,omitempty"`
-	RowFormat string `json:"row_format,omitempty"` // "object" (default) | "array"
-	Mode      string `json:"mode,omitempty"`       // "auto" (default) | "read" | "write"
-	MaxRows   int    `json:"max_rows,omitempty"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	SQL            string          `json:"sql"`
+	Params         []any           `json:"params,omitempty"`
+	RowFormat      string          `json:"row_format,omitempty"` // "object" (default) | "array"
+	Mode           string          `json:"mode,omitempty"`       // "auto" (default) | "read" | "write"
+	MaxRows        int             `json:"max_rows,omitempty"`
+	TimeoutMS      int             `json:"timeout_ms,omitempty"`
+	DryRun         bool            `json:"dry_run,omitempty"`
+	Cache          *cacheDirective `json:"cache,omitempty"`
+	InvalidateTags []string        `json:"invalidate_tags,omitempty"`
 }
 
 type batchStatement struct {
@@ -135,17 +191,34 @@ type batchStatement struct {
 }
 
 type batchRequest struct {
-	Atomic     *bool            `json:"atomic,omitempty"` // default: true
-	ReadOnly   bool             `json:"read_only,omitempty"`
-	Isolation  string           `json:"isolation,omitempty"`
-	RowFormat  string           `json:"row_format,omitempty"`
-	TimeoutMS  int              `json:"timeout_ms,omitempty"`
-	Statements []batchStatement `json:"statements"`
+	Atomic         *bool            `json:"atomic,omitempty"` // default: true
+	ReadOnly       bool             `json:"read_only,omitempty"`
+	Isolation      string           `json:"isolation,omitempty"`
+	RowFormat      string           `json:"row_format,omitempty"`
+	TimeoutMS      int              `json:"timeout_ms,omitempty"`
+	InvalidateTags []string         `json:"invalidate_tags,omitempty"`
+	Statements     []batchStatement `json:"statements"`
 }
 
 type txBeginRequest struct {
 	ReadOnly  bool   `json:"read_only,omitempty"`
 	Isolation string `json:"isolation,omitempty"`
+}
+
+type vectorSearchDTO struct {
+	Collection  string         `json:"collection"`
+	Embedding   []float64      `json:"embedding"`
+	HybridQuery string         `json:"hybrid_query,omitempty"`
+	Filter      map[string]any `json:"filter,omitempty"`
+	TopK        int            `json:"top_k,omitempty"`
+}
+
+type cacheInvalidateDTO struct {
+	Tags []string `json:"tags"`
+}
+
+type rejectApprovalDTO struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 type apiErrorBody struct {
@@ -179,19 +252,22 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":           "ready",
-		"dialect":          s.engine.Dialect(),
-		"has_read_replica": s.engine.HasReadReplica(),
-		"pool":             s.engine.Stats(),
-		"active_txs":       s.txMgr.ActiveCount(),
-		"active_ws":        s.wsTun.ActiveCount(),
+		"status":            "ready",
+		"dialect":           s.engine.Dialect(),
+		"has_read_replica":  s.engine.HasReadReplica(),
+		"rls_enabled":       s.cfg.Database.RLS.Enabled,
+		"pool":              s.engine.Stats(),
+		"active_txs":        s.txMgr.ActiveCount(),
+		"active_ws":         s.wsTun.ActiveCount(),
+		"pending_approvals": s.approvals.PendingCount(),
+		"cache_entries":     s.swrCache.Size(),
 	})
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount())
+	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount(), s.approvals.PendingCount(), s.swrCache.Size())
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
@@ -212,6 +288,12 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
+	if rlsErr != nil {
+		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Mint a token with the required RLS claim(s) in attrs (e.g. --attr tenant_id=acme).", false, "")
+		return
+	}
+
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
 		mode = "auto"
@@ -221,7 +303,8 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isReadOnly := s.cfg.Guardrails.ReadOnlyGlobal || principal.ReadOnly || mode == "read"
+	// Dry-run executes mutations inside a rolled-back transaction (safe even for read-only reviewers).
+	isReadOnly := !req.DryRun && (s.cfg.Guardrails.ReadOnlyGlobal || principal.ReadOnly || mode == "read")
 	analysis, pErr := guardrails.Validate(req.SQL, guardrails.Options{
 		ReadOnly:            isReadOnly,
 		AllowMultiStatement: s.cfg.Guardrails.AllowMultiStatement,
@@ -238,18 +321,10 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce write scope when executing mutating SQL.
-	if analysis.Kind != guardrails.KindRead && analysis.Kind != guardrails.KindExplain {
+	if !req.DryRun && analysis.Kind != guardrails.KindRead && analysis.Kind != guardrails.KindExplain {
 		if !principal.HasScope(auth.ScopeQueryWrite) {
-			s.writeError(w, r, http.StatusForbidden, "INSUFFICIENT_SCOPE", "mutating SQL requires 'query:write' scope", "Mint a token with scopes=['query:read','query:write'] or switch to a read-only SELECT query.", false, "")
+			s.writeError(w, r, http.StatusForbidden, "INSUFFICIENT_SCOPE", "mutating SQL requires 'query:write' scope", "Mint a token with scopes=['query:read','query:write'], or pass dry_run=true to preview safely.", false, "")
 			return
-		}
-	}
-
-	target := db.TargetPrimary
-	if s.engine.HasReadReplica() {
-		if mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica()) {
-			target = db.TargetReplica
 		}
 	}
 
@@ -263,16 +338,85 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	qCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	res, err := s.engine.Query(qCtx, req.SQL, req.Params, db.QueryOptions{
-		MaxRows:    s.effectiveMaxRows(principal, req.MaxRows),
-		RowFormat:  rowFormat,
-		Target:     target,
-		ReadOnlyTx: isReadOnly && analysis.Kind == guardrails.KindRead,
-	})
+	maxRows := s.effectiveMaxRows(principal, req.MaxRows)
+
+	// F2: Transactional Dry-Run Sandbox
+	if req.DryRun {
+		res, err := s.engine.DryRun(qCtx, req.SQL, req.Params, db.QueryOptions{
+			MaxRows:     maxRows,
+			RowFormat:   rowFormat,
+			Target:      db.TargetPrimary,
+			SessionVars: sessionVars,
+		})
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		s.metrics.ObserveDryRun()
+		if n := s.redactor.RedactResult(res, false); n > 0 {
+			s.metrics.ObservePIIRedacted(n)
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	// F4: Pre-flight EXPLAIN Cost Gate for HTTP read queries when enabled
+	if analysis.Kind == guardrails.KindRead {
+		if _, costErr := guardrails.CheckQueryCost(qCtx, s.engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false); costErr != nil {
+			s.metrics.ObserveCostGateBlocked()
+			s.writeError(w, r, http.StatusUnprocessableEntity, costErr.Code, costErr.Message, costErr.Hint, false, "")
+			return
+		}
+	}
+
+	target := db.TargetPrimary
+	if s.engine.HasReadReplica() {
+		if mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica()) {
+			target = db.TargetReplica
+		}
+	}
+
+	queryOpts := db.QueryOptions{
+		MaxRows:     maxRows,
+		RowFormat:   rowFormat,
+		Target:      target,
+		ReadOnlyTx:  isReadOnly && analysis.Kind == guardrails.KindRead,
+		SessionVars: sessionVars,
+	}
+
+	// F8: Regional SWR Read-Through Cache with Singleflight Coalescing (strictly tenant-scoped!)
+	var res *db.QueryResult
+	if req.Cache != nil && analysis.CanRouteToReplica() && s.cfg.Cache.Enabled {
+		tenantScope := tenantCacheScope(principal, sessionVars)
+		cacheKey := cache.BuildKey(tenantScope, string(s.engine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
+		entryOpts := cache.EntryOptions{
+			TTL:  time.Duration(req.Cache.TTLMS) * time.Millisecond,
+			SWR:  time.Duration(req.Cache.SWRMS) * time.Millisecond,
+			Tags: req.Cache.Tags,
+		}
+		var cacheStatus cache.Status
+		res, cacheStatus, err = s.swrCache.GetOrLoad(qCtx, cacheKey, entryOpts, func(loadCtx context.Context) (*db.QueryResult, error) {
+			return s.engine.Query(loadCtx, req.SQL, req.Params, queryOpts)
+		})
+		s.metrics.ObserveCache(string(cacheStatus))
+		w.Header().Set("X-CloudSQL-Cache", string(cacheStatus))
+	} else {
+		res, err = s.engine.Query(qCtx, req.SQL, req.Params, queryOpts)
+	}
+
 	if err != nil {
 		s.metrics.ObserveQuery(target, false, 0)
 		s.writeDBError(w, r, err)
 		return
+	}
+
+	// Invalidate cache tags on writes when requested.
+	if len(req.InvalidateTags) > 0 {
+		s.swrCache.InvalidateTags(req.InvalidateTags)
+	}
+
+	if n := s.redactor.RedactResult(res, false); n > 0 {
+		s.metrics.ObservePIIRedacted(n)
 	}
 	s.metrics.ObserveQuery(res.Target, true, res.RowCount)
 	writeJSON(w, http.StatusOK, res)
@@ -283,6 +427,11 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	var req batchRequest
 	if err := s.decodeJSON(w, r, &req); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Send JSON with a non-empty 'statements' array.", false, "")
+		return
+	}
+	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
+	if rlsErr != nil {
+		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Mint a token containing required RLS claims.", false, "")
 		return
 	}
 	if len(req.Statements) == 0 {
@@ -309,7 +458,6 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	isReadOnly := s.cfg.Guardrails.ReadOnlyGlobal || principal.ReadOnly || req.ReadOnly
 	allReplicaSafe := true
 
-	// Pre-validate every statement before opening a transaction.
 	for i, st := range req.Statements {
 		analysis, pErr := guardrails.Validate(st.SQL, guardrails.Options{
 			ReadOnly:            isReadOnly,
@@ -345,8 +493,9 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 
 	if atomicMode {
 		dbTx, err := s.engine.BeginTx(qCtx, db.TxOptions{
-			Isolation: req.Isolation,
-			ReadOnly:  isReadOnly || allReplicaSafe,
+			Isolation:   req.Isolation,
+			ReadOnly:    isReadOnly || allReplicaSafe,
+			SessionVars: sessionVars,
 		})
 		if err != nil {
 			s.writeDBError(w, r, err)
@@ -361,8 +510,9 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 
 		for _, st := range req.Statements {
 			res, err := dbTx.Query(qCtx, st.SQL, st.Params, db.QueryOptions{
-				MaxRows:   s.effectiveMaxRows(principal, st.MaxRows),
-				RowFormat: rowFormat,
+				MaxRows:     s.effectiveMaxRows(principal, st.MaxRows),
+				RowFormat:   rowFormat,
+				SessionVars: sessionVars,
 			})
 			if err != nil {
 				s.metrics.ObserveQuery(db.TargetPrimary, false, 0)
@@ -370,6 +520,9 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 				rolledBack = true
 				s.writeDBError(w, r, err)
 				return
+			}
+			if n := s.redactor.RedactResult(res, false); n > 0 {
+				s.metrics.ObservePIIRedacted(n)
 			}
 			s.metrics.ObserveQuery(res.Target, true, res.RowCount)
 			results = append(results, res)
@@ -386,19 +539,27 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 				target = db.TargetReplica
 			}
 			res, err := s.engine.Query(qCtx, st.SQL, st.Params, db.QueryOptions{
-				MaxRows:    s.effectiveMaxRows(principal, st.MaxRows),
-				RowFormat:  rowFormat,
-				Target:     target,
-				ReadOnlyTx: isReadOnly,
+				MaxRows:     s.effectiveMaxRows(principal, st.MaxRows),
+				RowFormat:   rowFormat,
+				Target:      target,
+				ReadOnlyTx:  isReadOnly,
+				SessionVars: sessionVars,
 			})
 			if err != nil {
 				s.metrics.ObserveQuery(target, false, 0)
 				s.writeDBError(w, r, err)
 				return
 			}
+			if n := s.redactor.RedactResult(res, false); n > 0 {
+				s.metrics.ObservePIIRedacted(n)
+			}
 			s.metrics.ObserveQuery(res.Target, true, res.RowCount)
 			results = append(results, res)
 		}
+	}
+
+	if len(req.InvalidateTags) > 0 {
+		s.swrCache.InvalidateTags(req.InvalidateTags)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -409,6 +570,11 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 	principal, _ := auth.PrincipalFromContext(r.Context())
+	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
+	if rlsErr != nil {
+		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Authenticate with required RLS claims.", false, "")
+		return
+	}
 	var req txBeginRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := s.decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
@@ -426,8 +592,9 @@ func (s *Server) handleTxBegin(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	sess, err := s.txMgr.Begin(ctx, principal.Subject, db.TxOptions{
-		Isolation: req.Isolation,
-		ReadOnly:  readOnly,
+		Isolation:   req.Isolation,
+		ReadOnly:    readOnly,
+		SessionVars: sessionVars,
 	})
 	if err != nil {
 		switch {
@@ -506,6 +673,9 @@ func (s *Server) handleTxQuery(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	if n := s.redactor.RedactResult(res, false); n > 0 {
+		s.metrics.ObservePIIRedacted(n)
+	}
 	s.metrics.ObserveQuery(res.Target, true, res.RowCount)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -556,21 +726,168 @@ func (s *Server) handleSchemaOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleSchemaDescribe(w http.ResponseWriter, r *http.Request) {
-	table := r.PathValue("table")
-	schema := r.URL.Query().Get("schema")
+func (s *Server) handleSchemaSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	neighbors := r.URL.Query().Get("neighbors") != "false"
+
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
 	defer cancel()
-	cols, err := s.engine.DescribeTable(ctx, schema, table)
+	res, err := s.schemaIdx.Search(ctx, q, limit, neighbors)
 	if err != nil {
-		s.writeError(w, r, http.StatusNotFound, "TABLE_NOT_FOUND", err.Error(), "Call GET /v1/schema to list available tables.", false, "")
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSchemaDescribe(w http.ResponseWriter, r *http.Request) {
+	table := r.PathValue("table")
+	schemaName := r.URL.Query().Get("schema")
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	cols, err := s.engine.DescribeTable(ctx, schemaName, table)
+	if err != nil {
+		s.writeError(w, r, http.StatusNotFound, "TABLE_NOT_FOUND", err.Error(), "Call GET /v1/schema/search to discover tables.", false, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"schema":  schema,
+		"schema":  schemaName,
 		"table":   table,
 		"columns": cols,
 	})
+}
+
+func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
+	if rlsErr != nil {
+		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Authenticate with required RLS claims.", false, "")
+		return
+	}
+
+	var req vectorSearchDTO
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Provide collection and numeric embedding array.", false, "")
+		return
+	}
+	colCfg, ok := s.vecCols[req.Collection]
+	if !ok {
+		s.writeError(w, r, http.StatusNotFound, "UNKNOWN_COLLECTION", fmt.Sprintf("vector collection %q is not configured", req.Collection), "Configure vector.collections in cloudsql-edge.yaml.", false, "")
+		return
+	}
+	topK := req.TopK
+	if topK <= 0 {
+		topK = s.cfg.Vector.DefaultTopK
+	}
+	if s.cfg.Vector.MaxTopK > 0 && topK > s.cfg.Vector.MaxTopK {
+		topK = s.cfg.Vector.MaxTopK
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveTimeout(principal, 0))
+	defer cancel()
+	matches, err := s.engine.VectorSearch(ctx, colCfg, db.VectorSearchRequest{
+		Collection:  req.Collection,
+		Embedding:   req.Embedding,
+		HybridQuery: req.HybridQuery,
+		Filter:      req.Filter,
+		TopK:        topK,
+		SessionVars: sessionVars,
+	})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"collection": req.Collection,
+		"matches":    matches,
+	})
+}
+
+func (s *Server) handleAdvisors(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	findings, err := s.engine.HealthAdvisors(ctx)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	slow, slowErr := s.engine.SlowQueries(ctx, limit)
+	resp := map[string]any{
+		"dialect":  s.engine.Dialect(),
+		"findings": findings,
+	}
+	if slowErr == nil {
+		resp["slow_queries"] = slow
+	} else {
+		resp["slow_queries_warning"] = slowErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) {
+	var req cacheInvalidateDTO
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Send { \"tags\": [\"...\"] }.", false, "")
+		return
+	}
+	evicted := s.swrCache.InvalidateTags(req.Tags)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"evicted": evicted,
+		"tags":    req.Tags,
+	})
+}
+
+func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
+	statusFilter := approvals.Status(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))))
+	list := s.approvals.List(statusFilter)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"approvals": list,
+		"count":     len(list),
+	})
+}
+
+func (s *Server) handleApprovalApprove(w http.ResponseWriter, r *http.Request) {
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	id := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	prop, err := s.approvals.Approve(ctx, id, principal.Subject, s.engine, s.cfg.Guardrails.DefaultMaxRows)
+	if err != nil {
+		switch {
+		case errors.Is(err, approvals.ErrApprovalNotFound):
+			s.writeError(w, r, http.StatusNotFound, "APPROVAL_NOT_FOUND", err.Error(), "List active proposals with GET /v1/approvals.", false, "")
+		case errors.Is(err, approvals.ErrApprovalResolved):
+			s.writeError(w, r, http.StatusConflict, "APPROVAL_ALREADY_RESOLVED", err.Error(), "", false, "")
+		default:
+			s.writeDBError(w, r, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, prop)
+}
+
+func (s *Server) handleApprovalReject(w http.ResponseWriter, r *http.Request) {
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	id := r.PathValue("id")
+	var req rejectApprovalDTO
+	if r.Body != nil && r.ContentLength != 0 {
+		_ = s.decodeJSON(w, r, &req)
+	}
+	prop, err := s.approvals.Reject(id, principal.Subject, req.Reason)
+	if err != nil {
+		switch {
+		case errors.Is(err, approvals.ErrApprovalNotFound):
+			s.writeError(w, r, http.StatusNotFound, "APPROVAL_NOT_FOUND", err.Error(), "", false, "")
+		case errors.Is(err, approvals.ErrApprovalResolved):
+			s.writeError(w, r, http.StatusConflict, "APPROVAL_ALREADY_RESOLVED", err.Error(), "", false, "")
+		default:
+			s.writeError(w, r, http.StatusInternalServerError, "APPROVAL_ERROR", err.Error(), "", false, "")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, prop)
 }
 
 // --- Middleware ---
@@ -585,12 +902,8 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
-// Unwrap supports http.ResponseController.
-func (sr *statusRecorder) Unwrap() http.ResponseWriter {
-	return sr.ResponseWriter
-}
+func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
 
-// Hijack delegates connection hijacking so WebSocket upgrades work through middleware.
 func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hj, ok := sr.ResponseWriter.(http.Hijacker)
 	if !ok {
@@ -599,7 +912,6 @@ func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return hj.Hijack()
 }
 
-// Flush delegates streaming flushes for SSE / chunked responses.
 func (sr *statusRecorder) Flush() {
 	if fl, ok := sr.ResponseWriter.(http.Flusher); ok {
 		fl.Flush()
@@ -619,7 +931,6 @@ func (s *Server) middlewareChain(next http.Handler) http.Handler {
 			w.Header().Set("traceparent", tp)
 		}
 
-		// Strict CORS handling
 		if origin := r.Header.Get("Origin"); origin != "" && s.isOriginAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
@@ -701,6 +1012,17 @@ type reqIDKey struct{}
 func requestIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(reqIDKey{}).(string)
 	return id
+}
+
+func tenantCacheScope(p auth.Principal, sessionVars map[string]string) string {
+	if len(sessionVars) > 0 {
+		b, _ := json.Marshal(sessionVars)
+		return "rls:" + string(b)
+	}
+	if tid, ok := p.ClaimValue("tenant_id"); ok {
+		return "tenant:" + tid
+	}
+	return "global"
 }
 
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -788,7 +1110,7 @@ func (s *Server) writeDBError(w http.ResponseWriter, r *http.Request, err error)
 	retryable := db.IsTransientError(err)
 	status := http.StatusBadRequest
 	code := "QUERY_FAILED"
-	hint := "Check SQL syntax, parameter placeholders ($1 for Postgres, ? for MySQL), and table/column names via GET /v1/schema."
+	hint := "Check SQL syntax, parameter placeholders ($1 for Postgres, ? for MySQL), and table/column names via GET /v1/schema/search."
 
 	if errors.Is(err, context.DeadlineExceeded) {
 		status = http.StatusGatewayTimeout

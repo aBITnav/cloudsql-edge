@@ -41,8 +41,11 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 						"params":     map[string]any{"type": "array", "items": map[string]any{}, "description": "Positional bind parameters."},
 						"row_format": map[string]any{"type": "string", "enum": []string{"object", "array"}, "default": "object"},
 						"mode":       map[string]any{"type": "string", "enum": []string{"auto", "read", "write"}, "default": "auto"},
-						"max_rows":   map[string]any{"type": "integer", "minimum": 1, "maximum": cfg.Guardrails.HardMaxRows},
-						"timeout_ms": map[string]any{"type": "integer", "minimum": 100},
+						"max_rows":        map[string]any{"type": "integer", "minimum": 1, "maximum": cfg.Guardrails.HardMaxRows},
+						"timeout_ms":      map[string]any{"type": "integer", "minimum": 100},
+						"dry_run":         map[string]any{"type": "boolean", "description": "Execute inside BEGIN ... ROLLBACK to preview affected rows without committing."},
+						"cache":           map[string]any{"type": "object", "properties": map[string]any{"ttl_ms": map[string]any{"type": "integer"}, "swr_ms": map[string]any{"type": "integer"}, "tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}},
+						"invalidate_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					},
 				},
 				"BatchRequest": map[string]any{
@@ -158,6 +161,55 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Schema table list"}},
 				},
 			},
+			"/v1/schema/search": map[string]any{
+				"get": map[string]any{
+					"operationId": "searchSchema",
+					"summary":     "Semantic keyword search over tables, columns, and 1-hop FK neighbors returning compact DDL",
+					"responses":   map[string]any{"200": map[string]any{"description": "Ranked compact schema cards"}},
+				},
+			},
+			"/v1/vector/search": map[string]any{
+				"post": map[string]any{
+					"operationId": "vectorSearch",
+					"summary":     "RLS-enforced pgvector cosine + optional full-text hybrid search",
+					"responses":   map[string]any{"200": map[string]any{"description": "Ranked vector matches"}},
+				},
+			},
+			"/v1/advisors": map[string]any{
+				"get": map[string]any{
+					"operationId": "getAdvisors",
+					"summary":     "Fetch live slow queries and security/performance advisor findings",
+					"responses":   map[string]any{"200": map[string]any{"description": "Advisor findings and slow query digests"}},
+				},
+			},
+			"/v1/approvals": map[string]any{
+				"get": map[string]any{
+					"operationId": "listApprovals",
+					"summary":     "List pending or resolved 2-phase human-in-the-loop mutation approvals",
+					"responses":   map[string]any{"200": map[string]any{"description": "Approval proposals"}},
+				},
+			},
+			"/v1/approvals/{id}/approve": map[string]any{
+				"post": map[string]any{
+					"operationId": "approveMutation",
+					"summary":     "Approve and execute a pending dry-run verified mutation",
+					"responses":   map[string]any{"200": map[string]any{"description": "Approved and executed"}},
+				},
+			},
+			"/v1/approvals/{id}/reject": map[string]any{
+				"post": map[string]any{
+					"operationId": "rejectMutation",
+					"summary":     "Reject a pending mutation approval",
+					"responses":   map[string]any{"200": map[string]any{"description": "Rejected"}},
+				},
+			},
+			"/v1/cache/invalidate": map[string]any{
+				"post": map[string]any{
+					"operationId": "invalidateCacheTags",
+					"summary":     "Evict regional SWR cache entries by tag",
+					"responses":   map[string]any{"200": map[string]any{"description": "Eviction summary"}},
+				},
+			},
 			"/v1/schema/{table}": map[string]any{
 				"get": map[string]any{
 					"operationId": "describeTable",
@@ -218,20 +270,29 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	fmt.Fprintf(&b, "- Default Query Timeout: `%s` (Max: `%s`)\n", cfg.Guardrails.DefaultQueryTimeout, cfg.Guardrails.MaxQueryTimeout)
 	fmt.Fprintf(&b, "- Global Read-Only Mode: `%v`\n", cfg.Guardrails.ReadOnlyGlobal)
 	fmt.Fprintf(&b, "- Block DDL: `%v`\n", cfg.Guardrails.BlockDDL)
+	fmt.Fprintf(&b, "- JWT->RLS Session Injection: `%v`\n", cfg.Database.RLS.Enabled)
+	fmt.Fprintf(&b, "- Pre-Flight EXPLAIN Cost Gate: `%v`\n", cfg.Guardrails.CostGate.Enabled)
+	fmt.Fprintf(&b, "- Middleware PII Redaction: `%v` (MCP XML Fence: `%v`)\n", cfg.Guardrails.PII.Enabled, cfg.Guardrails.PII.FenceMCPOutput)
+	fmt.Fprintf(&b, "- Regional SWR Query Cache: `%v`\n", cfg.Cache.Enabled)
+	fmt.Fprintf(&b, "- 2-Phase Human Approvals: `%v`\n", cfg.Approvals.Enabled)
 	fmt.Fprintf(&b, "- Interactive HTTP Transactions: `%v`\n", cfg.Tx.Enabled)
 	fmt.Fprintf(&b, "- WebSocket Wire Tunnel: `%v`\n", cfg.WebSocket.Enabled)
-	fmt.Fprintf(&b, "- Native MCP Server (`/mcp`): `%v`\n\n", cfg.MCP.Enabled)
+	fmt.Fprintf(&b, "- Native MCP Server (`/mcp`): `%v` (Compact Output: `%v`)\n\n", cfg.MCP.Enabled, cfg.MCP.CompactOutput)
 
 	b.WriteString("## Authentication\n")
 	b.WriteString("Pass credentials via `Authorization: Bearer <token>` (HS256 scoped edge JWT, Google OIDC ID token, or static API key) or `X-CloudSQL-Edge-Token: <token>`.\n")
 	b.WriteString("For WebSocket upgrades in edge/browser runtimes: `Sec-WebSocket-Protocol: cloudsql-edge.v1, bearer.<token>`.\n\n")
 
 	b.WriteString("## Endpoints\n")
-	b.WriteString("- `POST /v1/query` — `{ \"sql\": \"SELECT ... WHERE id = $1\", \"params\": [1], \"row_format\": \"object\"|\"array\", \"mode\": \"auto\"|\"read\"|\"write\" }`\n")
+	b.WriteString("- `POST /v1/query` — `{ \"sql\": \"SELECT ... WHERE id = $1\", \"params\": [1], \"row_format\": \"object\"|\"array\", \"mode\": \"auto\"|\"read\"|\"write\", \"dry_run\": false, \"cache\": {\"ttl_ms\": 10000, \"tags\": [\"users\"]} }`\n")
 	b.WriteString("- `POST /v1/batch` — `{ \"atomic\": true, \"statements\": [{ \"sql\": \"...\", \"params\": [] }] }`\n")
 	b.WriteString("- `POST /v1/tx/begin` -> `{ \"tx_id\": \"tx_...\" }`, then `POST /v1/tx/{id}/query`, `POST /v1/tx/{id}/commit`, `POST /v1/tx/{id}/rollback`\n")
-	b.WriteString("- `GET /v1/schema` & `GET /v1/schema/{table}` — Read-only table and column metadata\n")
-	b.WriteString("- `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`)\n")
+	b.WriteString("- `GET /v1/schema/search?q=...&neighbors=true`, `GET /v1/schema`, `GET /v1/schema/{table}` — Semantic & structural schema discovery\n")
+	b.WriteString("- `POST /v1/vector/search` — RLS-enforced hybrid `pgvector` + FTS search\n")
+	b.WriteString("- `GET /v1/advisors` — Live slow query digests & security/performance advisor findings\n")
+	b.WriteString("- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/reject` — 2-phase human-in-the-loop mutation approvals\n")
+	b.WriteString("- `POST /v1/cache/invalidate` — Tag-based SWR cache invalidation\n")
+	b.WriteString("- `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`cloudsql_search_schema`, `cloudsql_dry_run_mutation`, `cloudsql_explain_query`, `cloudsql_semantic_search`, `cloudsql_slow_queries`, `cloudsql_health_advisors`, plus declarative tools)\n")
 	b.WriteString("- `GET /openapi.json` — OpenAPI 3.1 schema\n")
 	b.WriteString("- `GET /healthz`, `GET /readyz`, `GET /metrics` — Health & Prometheus observability\n\n")
 

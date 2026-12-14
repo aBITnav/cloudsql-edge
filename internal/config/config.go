@@ -29,20 +29,32 @@ const (
 	IPTypePSC     IPType = "psc"
 )
 
+// QueryExecMode controls PostgreSQL pgx query execution protocol (solves PgBouncer prepared-statement collisions).
+type QueryExecMode string
+
+const (
+	ExecModeCacheStatement QueryExecMode = "cache_statement"
+	ExecModeExec           QueryExecMode = "exec"
+	ExecModeSimpleProtocol QueryExecMode = "simple_protocol"
+)
+
 // Config is the root configuration for the cloudsql-edge gateway.
 type Config struct {
-	Environment string         `yaml:"environment"` // "production", "staging", "development"
-	Server      ServerConfig   `yaml:"server"`
-	Database    DatabaseConfig `yaml:"database"`
-	Auth        AuthConfig     `yaml:"auth"`
-	Guardrails  GuardrailCfg   `yaml:"guardrails"`
-	Tx          TxConfig       `yaml:"transactions"`
-	WebSocket   WSConfig       `yaml:"websocket"`
-	MCP         MCPConfig      `yaml:"mcp"`
-	Logging     LoggingConfig  `yaml:"logging"`
+	Environment string          `yaml:"environment"` // "production", "staging", "development"
+	Server      ServerConfig    `yaml:"server"`
+	Database    DatabaseConfig  `yaml:"database"`
+	Auth        AuthConfig      `yaml:"auth"`
+	Guardrails  GuardrailCfg    `yaml:"guardrails"`
+	Tx          TxConfig        `yaml:"transactions"`
+	WebSocket   WSConfig        `yaml:"websocket"`
+	Approvals   ApprovalsConfig `yaml:"approvals"`
+	Cache       CacheConfig     `yaml:"cache"`
+	Vector      VectorConfig    `yaml:"vector"`
+	MCP         MCPConfig       `yaml:"mcp"`
+	Logging     LoggingConfig   `yaml:"logging"`
 }
 
-// ServerConfig controls HTTP listener, timeouts, CORS, and body limits.
+// ServerConfig controls HTTP listener, timeouts, CORS, studio, and body limits.
 type ServerConfig struct {
 	Addr             string        `yaml:"addr"`
 	ReadTimeout      time.Duration `yaml:"read_timeout"`
@@ -54,8 +66,16 @@ type ServerConfig struct {
 	EnableOpenAPI    bool          `yaml:"enable_openapi"`
 	EnableLLMsTxt    bool          `yaml:"enable_llms_txt"`
 	EnableSchemaAPI  bool          `yaml:"enable_schema_api"`
+	EnableStudio     bool          `yaml:"enable_studio"` // Dev-only embedded browser studio (blocked in production)
 	PublicBaseURL    string        `yaml:"public_base_url"`
 	TrustProxyHeader bool          `yaml:"trust_proxy_headers"`
+}
+
+// RLSConfig injects verified JWT/OIDC claims into transaction-local Postgres session vars (SET LOCAL).
+type RLSConfig struct {
+	Enabled       bool              `yaml:"enabled"`
+	RequireClaims []string          `yaml:"require_claims"` // e.g. ["tenant_id"]
+	SessionVars   map[string]string `yaml:"session_vars"`   // e.g. {"app.current_tenant": "${claim.tenant_id}"}
 }
 
 // DatabaseConfig configures Cloud SQL (or direct DSN / mock) connectivity and pooling.
@@ -72,6 +92,8 @@ type DatabaseConfig struct {
 	DirectDSN           string        `yaml:"direct_dsn"`   // optional direct TCP DSN for local dev/CI
 	ReadReplicaDSN      string        `yaml:"read_replica_dsn"`
 	AutoReadSplit       bool          `yaml:"auto_read_split"`
+	QueryExecMode       QueryExecMode `yaml:"query_exec_mode"` // cache_statement | exec | simple_protocol
+	RLS                 RLSConfig     `yaml:"rls"`
 	MaxOpenConns        int32         `yaml:"max_open_conns"`
 	MinIdleConns        int32         `yaml:"min_idle_conns"`
 	MaxConnLifetime     time.Duration `yaml:"max_conn_lifetime"`
@@ -97,38 +119,69 @@ type SigningKey struct {
 
 // OIDCConfig configures Google Cloud IAM / OIDC identity token verification.
 type OIDCConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	Audience        string   `yaml:"audience"`
-	AllowedEmails   []string `yaml:"allowed_emails"`
-	AllowedDomains  []string `yaml:"allowed_domains"`
-	DefaultScopes   []string `yaml:"default_scopes"`
-	DefaultReadOnly bool     `yaml:"default_read_only"`
+	Enabled         bool              `yaml:"enabled"`
+	Audience        string            `yaml:"audience"`
+	AllowedEmails   []string          `yaml:"allowed_emails"`
+	AllowedDomains  []string          `yaml:"allowed_domains"`
+	DefaultScopes   []string          `yaml:"default_scopes"`
+	DefaultReadOnly bool              `yaml:"default_read_only"`
+	ClaimMapping    map[string]string `yaml:"claim_mapping"` // map OIDC claim -> Principal.Attributes key
 }
 
 // StaticAPIKeyCfg defines a scoped static API key (prefer SHA256Hash in production).
 type StaticAPIKeyCfg struct {
-	Name        string   `yaml:"name"`
-	Key         string   `yaml:"key"`         // plaintext (convenience for local/secret env)
-	SHA256Hash  string   `yaml:"sha256_hash"` // hex-encoded SHA-256 of the raw key
-	Scopes      []string `yaml:"scopes"`
-	ReadOnly    bool     `yaml:"read_only"`
-	MaxRows     int      `yaml:"max_rows"`
-	TimeoutMS   int      `yaml:"timeout_ms"`
-	RateLimitPS float64  `yaml:"rate_limit_rps"`
+	Name        string            `yaml:"name"`
+	Key         string            `yaml:"key"`         // plaintext (convenience for local/secret env)
+	SHA256Hash  string            `yaml:"sha256_hash"` // hex-encoded SHA-256 of the raw key
+	Scopes      []string          `yaml:"scopes"`
+	ReadOnly    bool              `yaml:"read_only"`
+	MaxRows     int               `yaml:"max_rows"`
+	TimeoutMS   int               `yaml:"timeout_ms"`
+	RateLimitPS float64           `yaml:"rate_limit_rps"`
+	Attributes  map[string]string `yaml:"attributes"` // optional fixed tenant/role attributes for RLS
 }
 
-// GuardrailCfg enforces query safety, row bounds, statement timeouts, and rate limits.
+// CostGateConfig enforces pre-flight EXPLAIN cost and row-scan circuit breaking.
+type CostGateConfig struct {
+	Enabled               bool    `yaml:"enabled"`
+	ApplyToMCP            bool    `yaml:"apply_to_mcp"`
+	ApplyToHTTP           bool    `yaml:"apply_to_http"`
+	MaxPlanCost           float64 `yaml:"max_plan_cost"`
+	MaxPlanRows           int64   `yaml:"max_plan_rows"`
+	BlockSeqScanAboveRows int64   `yaml:"block_seq_scan_above_rows"`
+}
+
+// ColumnPolicy defines a column-level PII masking or denial rule.
+type ColumnPolicy struct {
+	Column string `yaml:"column"` // e.g. "password_hash", "users.ssn", "*.api_secret"
+	Action string `yaml:"action"` // "deny" | "mask" | "hash"
+}
+
+// PIIConfig configures middleware PII redaction, column policies, and prompt-injection fencing.
+type PIIConfig struct {
+	Enabled        bool           `yaml:"enabled"`
+	ApplyToHTTP    bool           `yaml:"apply_to_http"`
+	ApplyToMCP     bool           `yaml:"apply_to_mcp"`
+	ScrubPatterns  bool           `yaml:"scrub_patterns"`   // scrub SSNs, credit cards, JWTs, cloud keys
+	FenceMCPOutput bool           `yaml:"fence_mcp_output"` // wrap MCP data in <untrusted_database_rows>
+	HashSalt       string         `yaml:"hash_salt"`
+	Columns        []ColumnPolicy `yaml:"columns"`
+}
+
+// GuardrailCfg enforces query safety, row bounds, cost gates, PII policies, and rate limits.
 type GuardrailCfg struct {
-	DefaultMaxRows      int           `yaml:"default_max_rows"`
-	HardMaxRows         int           `yaml:"hard_max_rows"`
-	DefaultQueryTimeout time.Duration `yaml:"default_query_timeout"`
-	MaxQueryTimeout     time.Duration `yaml:"max_query_timeout"`
-	MaxBatchStatements  int           `yaml:"max_batch_statements"`
-	ReadOnlyGlobal      bool          `yaml:"read_only_global"`
-	AllowMultiStatement bool          `yaml:"allow_multi_statement"`
-	RateLimitRPS        float64       `yaml:"rate_limit_rps"`
-	RateLimitBurst      int           `yaml:"rate_limit_burst"`
-	BlockDDL            bool          `yaml:"block_ddl"`
+	DefaultMaxRows      int            `yaml:"default_max_rows"`
+	HardMaxRows         int            `yaml:"hard_max_rows"`
+	DefaultQueryTimeout time.Duration  `yaml:"default_query_timeout"`
+	MaxQueryTimeout     time.Duration  `yaml:"max_query_timeout"`
+	MaxBatchStatements  int            `yaml:"max_batch_statements"`
+	ReadOnlyGlobal      bool           `yaml:"read_only_global"`
+	AllowMultiStatement bool           `yaml:"allow_multi_statement"`
+	RateLimitRPS        float64        `yaml:"rate_limit_rps"`
+	RateLimitBurst      int            `yaml:"rate_limit_burst"`
+	BlockDDL            bool           `yaml:"block_ddl"`
+	CostGate            CostGateConfig `yaml:"cost_gate"`
+	PII                 PIIConfig      `yaml:"pii"`
 }
 
 // TxConfig configures interactive HTTP transactions.
@@ -146,6 +199,42 @@ type WSConfig struct {
 	IdleTimeout time.Duration `yaml:"idle_timeout"`
 }
 
+// ApprovalsConfig configures 2-phase human-in-the-loop approvals for agent mutations.
+type ApprovalsConfig struct {
+	Enabled    bool          `yaml:"enabled"`
+	TTL        time.Duration `yaml:"ttl"`
+	MaxPending int           `yaml:"max_pending"`
+	WebhookURL string        `yaml:"webhook_url"`
+}
+
+// CacheConfig configures the regional SWR read-through query cache with singleflight coalescing.
+type CacheConfig struct {
+	Enabled    bool          `yaml:"enabled"`
+	MaxEntries int           `yaml:"max_entries"`
+	DefaultTTL time.Duration `yaml:"default_ttl"`
+	DefaultSWR time.Duration `yaml:"default_swr"`
+}
+
+// VectorCollectionConfig defines an RLS-aware pgvector + optional FTS hybrid collection.
+type VectorCollectionConfig struct {
+	Name            string   `yaml:"name"`
+	Table           string   `yaml:"table"`            // e.g. "public.documents"
+	IDColumn        string   `yaml:"id_column"`        // default: "id"
+	ContentColumn   string   `yaml:"content_column"`   // default: "content"
+	EmbeddingColumn string   `yaml:"embedding_column"` // default: "embedding"
+	MetadataColumns []string `yaml:"metadata_columns"` // safe allowlisted columns to return/filter
+	FTSColumn       string   `yaml:"fts_column"`       // optional tsvector column for hybrid RRF search
+	Dimensions      int      `yaml:"dimensions"`       // optional expected embedding dimension check
+}
+
+// VectorConfig configures multi-tenant pgvector hybrid search collections.
+type VectorConfig struct {
+	Enabled     bool                     `yaml:"enabled"`
+	DefaultTopK int                      `yaml:"default_top_k"`
+	MaxTopK     int                      `yaml:"max_top_k"`
+	Collections []VectorCollectionConfig `yaml:"collections"`
+}
+
 // MCPConfig configures the native Model Context Protocol (MCP) endpoint (/mcp).
 type MCPConfig struct {
 	Enabled            bool          `yaml:"enabled"`
@@ -153,27 +242,34 @@ type MCPConfig struct {
 	EnableSchemaTools  bool          `yaml:"enable_schema_tools"`
 	EnableReadOnlySQL  bool          `yaml:"enable_readonly_sql"`
 	EnableExplainTool  bool          `yaml:"enable_explain_tool"`
+	EnableDryRunTool   bool          `yaml:"enable_dry_run_tool"`
+	EnableAdvisorTools bool          `yaml:"enable_advisor_tools"`
+	EnableVectorTool   bool          `yaml:"enable_vector_tool"`
+	CompactOutput      bool          `yaml:"compact_output"`     // compact tabular Markdown for 50%+ token savings
+	MaxResponseBytes   int           `yaml:"max_response_bytes"` // hard token/byte cap for MCP text payloads
 	DefaultMaxRows     int           `yaml:"default_max_rows"`
 	Tools              []MCPToolSpec `yaml:"tools"`
 }
 
-// MCPToolSpec defines a declarative, parameterized read-only (or explicitly write-scoped) agent tool.
+// MCPToolSpec defines a declarative, parameterized read-only (or approval-gated write) agent tool.
 type MCPToolSpec struct {
-	Name        string             `yaml:"name"`
-	Description string             `yaml:"description"`
-	SQL         string             `yaml:"sql"`
-	ReadOnly    bool               `yaml:"read_only"`
-	MaxRows     int                `yaml:"max_rows"`
-	Params      []MCPToolParamSpec `yaml:"params"`
+	Name            string             `yaml:"name"`
+	Description     string             `yaml:"description"`
+	SQL             string             `yaml:"sql"`
+	ReadOnly        bool               `yaml:"read_only"`
+	RequireApproval bool               `yaml:"require_approval"` // 2-phase dry-run + human approval before commit
+	MaxRows         int                `yaml:"max_rows"`
+	Params          []MCPToolParamSpec `yaml:"params"`
 }
 
-// MCPToolParamSpec describes an ordered bind parameter ($1..$N or ?) mapped to a named JSON argument.
+// MCPToolParamSpec describes an ordered bind parameter ($1..$N or ?) mapped to a named JSON arg or verified JWT claim.
 type MCPToolParamSpec struct {
 	Name        string `yaml:"name"`
 	Type        string `yaml:"type"` // "string", "integer", "number", "boolean"
 	Description string `yaml:"description"`
 	Required    bool   `yaml:"required"`
 	Default     any    `yaml:"default"`
+	Source      string `yaml:"source"` // optional authenticated param: "claim.sub", "claim.tenant_id", etc.
 }
 
 // LoggingConfig configures structured JSON/text logging.
@@ -196,6 +292,7 @@ func Default() Config {
 			EnableOpenAPI:   true,
 			EnableLLMsTxt:   true,
 			EnableSchemaAPI: true,
+			EnableStudio:    false,
 		},
 		Database: DatabaseConfig{
 			Engine:          EnginePostgres,
@@ -203,6 +300,7 @@ func Default() Config {
 			IPType:          IPTypePrivate,
 			LazyRefresh:     true, // Optimal for Cloud Run CPU throttling
 			AutoReadSplit:   true,
+			QueryExecMode:   ExecModeExec, // Pool-safe default (no PgBouncer prepared-statement collisions)
 			MaxOpenConns:    20,
 			MinIdleConns:    2,
 			MaxConnLifetime: 30 * time.Minute,
@@ -228,6 +326,21 @@ func Default() Config {
 			RateLimitRPS:        100,
 			RateLimitBurst:      200,
 			BlockDDL:            true,
+			CostGate: CostGateConfig{
+				Enabled:               false,
+				ApplyToMCP:            true,
+				ApplyToHTTP:           false,
+				MaxPlanCost:           50000,
+				MaxPlanRows:           100000,
+				BlockSeqScanAboveRows: 50000,
+			},
+			PII: PIIConfig{
+				Enabled:        false,
+				ApplyToHTTP:    false,
+				ApplyToMCP:     true,
+				ScrubPatterns:  true,
+				FenceMCPOutput: true,
+			},
 		},
 		Tx: TxConfig{
 			Enabled:     true,
@@ -240,13 +353,34 @@ func Default() Config {
 			MaxActive:   128,
 			IdleTimeout: 5 * time.Minute,
 		},
+		Approvals: ApprovalsConfig{
+			Enabled:    true,
+			TTL:        15 * time.Minute,
+			MaxPending: 256,
+		},
+		Cache: CacheConfig{
+			Enabled:    true,
+			MaxEntries: 2048,
+			DefaultTTL: 10 * time.Second,
+			DefaultSWR: 60 * time.Second,
+		},
+		Vector: VectorConfig{
+			Enabled:     true,
+			DefaultTopK: 10,
+			MaxTopK:     100,
+		},
 		MCP: MCPConfig{
-			Enabled:           true,
-			ServerName:        "cloudsql-edge",
-			EnableSchemaTools: true,
-			EnableReadOnlySQL: false, // Least-privilege default; opt-in via config/env
-			EnableExplainTool: true,
-			DefaultMaxRows:    200,
+			Enabled:            true,
+			ServerName:         "cloudsql-edge",
+			EnableSchemaTools:  true,
+			EnableReadOnlySQL:  false, // Least-privilege default; opt-in via config/env
+			EnableExplainTool:  true,
+			EnableDryRunTool:   true,
+			EnableAdvisorTools: true,
+			EnableVectorTool:   true,
+			CompactOutput:      true,
+			MaxResponseBytes:   16384,
+			DefaultMaxRows:     200,
 		},
 		Logging: LoggingConfig{
 			Level:  "info",
@@ -298,6 +432,9 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("CLOUDSQL_EDGE_ALLOWED_ORIGINS"); v != "" {
 		cfg.Server.AllowedOrigins = splitCSV(v)
 	}
+	if v, ok := envBool("CLOUDSQL_EDGE_ENABLE_STUDIO"); ok {
+		cfg.Server.EnableStudio = v
+	}
 
 	// Database env vars (aligned with README + Cloud Run conventions)
 	if v := os.Getenv("CLOUDSQL_ENGINE"); v != "" {
@@ -332,6 +469,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("CLOUDSQL_READ_REPLICA_DSN"); v != "" {
 		cfg.Database.ReadReplicaDSN = v
+	}
+	if v := os.Getenv("CLOUDSQL_QUERY_EXEC_MODE"); v != "" {
+		cfg.Database.QueryExecMode = QueryExecMode(strings.ToLower(strings.TrimSpace(v)))
 	}
 	if v, ok := envInt("CLOUDSQL_MAX_OPEN_CONNS"); ok {
 		cfg.Database.MaxOpenConns = int32(v)
@@ -385,6 +525,12 @@ func applyEnv(cfg *Config) {
 	if v, ok := envBool("CLOUDSQL_EDGE_BLOCK_DDL"); ok {
 		cfg.Guardrails.BlockDDL = v
 	}
+	if v, ok := envBool("CLOUDSQL_EDGE_COST_GATE"); ok {
+		cfg.Guardrails.CostGate.Enabled = v
+	}
+	if v, ok := envBool("CLOUDSQL_EDGE_PII_REDACTION"); ok {
+		cfg.Guardrails.PII.Enabled = v
+	}
 	if v, ok := envInt("CLOUDSQL_EDGE_DEFAULT_MAX_ROWS"); ok {
 		cfg.Guardrails.DefaultMaxRows = v
 	}
@@ -417,6 +563,16 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("database.engine must be postgres, mysql, or mock (got %q)", c.Database.Engine))
 	}
 
+	switch c.Database.QueryExecMode {
+	case "", ExecModeCacheStatement, ExecModeExec, ExecModeSimpleProtocol:
+	default:
+		errs = append(errs, fmt.Errorf("database.query_exec_mode must be cache_statement, exec, or simple_protocol (got %q)", c.Database.QueryExecMode))
+	}
+
+	if c.Server.EnableStudio && c.Environment == "production" {
+		errs = append(errs, errors.New("server.enable_studio cannot be enabled when environment=production"))
+	}
+
 	if c.Database.Engine != EngineMock {
 		if c.Database.DirectDSN == "" {
 			if c.Database.Instance == "" {
@@ -438,6 +594,15 @@ func (c Config) Validate() error {
 		case IPTypePublic, IPTypePrivate, IPTypePSC:
 		default:
 			errs = append(errs, fmt.Errorf("database.ip_type must be public, private, or psc (got %q)", c.Database.IPType))
+		}
+	}
+
+	// RLS session var validation (prevent invalid Postgres setting names)
+	if c.Database.RLS.Enabled {
+		for k := range c.Database.RLS.SessionVars {
+			if !isValidSessionVarName(k) {
+				errs = append(errs, fmt.Errorf("invalid database.rls.session_vars key %q (must match [a-zA-Z0-9_.]+)", k))
+			}
 		}
 	}
 
@@ -479,6 +644,28 @@ func (c Config) Validate() error {
 	if c.Guardrails.MaxBatchStatements <= 0 {
 		errs = append(errs, errors.New("guardrails.max_batch_statements must be > 0"))
 	}
+	for i, col := range c.Guardrails.PII.Columns {
+		switch strings.ToLower(col.Action) {
+		case "deny", "mask", "hash":
+		default:
+			errs = append(errs, fmt.Errorf("guardrails.pii.columns[%d].action must be deny, mask, or hash (got %q)", i, col.Action))
+		}
+	}
+
+	// Vector collections validation
+	seenCols := make(map[string]struct{}, len(c.Vector.Collections))
+	for i, vc := range c.Vector.Collections {
+		if strings.TrimSpace(vc.Name) == "" {
+			errs = append(errs, fmt.Errorf("vector.collections[%d].name is required", i))
+		}
+		if !isSafeSQLIdentifier(vc.Table) {
+			errs = append(errs, fmt.Errorf("vector.collections[%d].table %q is not a valid SQL identifier", i, vc.Table))
+		}
+		if _, dup := seenCols[vc.Name]; dup {
+			errs = append(errs, fmt.Errorf("duplicate vector collection %q", vc.Name))
+		}
+		seenCols[vc.Name] = struct{}{}
+	}
 
 	// MCP declarative tools validation
 	seenTools := make(map[string]struct{}, len(c.MCP.Tools))
@@ -496,6 +683,34 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func isValidSessionVarName(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeSQLIdentifier(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func envBool(key string) (bool, bool) {

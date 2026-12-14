@@ -1,0 +1,64 @@
+import json
+import unittest
+import urllib.request
+
+from cloudsql_edge import CloudSQLEdgeClient, CloudSQLEdgeError, load_agent_tools, load_openai_function_tools
+
+
+class TestCloudSQLEdgePythonSDK(unittest.TestCase):
+    def test_query_dry_run_vector_and_adk_tools(self) -> None:
+        calls: list[tuple[str, str, dict]] = []
+
+        def fake_opener(req: urllib.request.Request, _timeout: float) -> tuple[int, bytes]:
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            calls.append((req.get_method(), req.full_url, body))
+            self.assertEqual(req.get_header("Authorization"), "Bearer py-tok")
+
+            if req.full_url.endswith("/v1/query"):
+                return 200, json.dumps({"rows": [{"id": 1}], "dry_run": body.get("dry_run", False), "rolled_back": body.get("dry_run", False)}).encode()
+            if req.full_url.endswith("/v1/vector/search"):
+                return 200, json.dumps({"collection": "docs", "matches": [{"id": 1, "content": "Acme policy", "score": 0.99}]}).encode()
+            if req.full_url.endswith("/mcp"):
+                if body["method"] == "tools/list":
+                    return 200, json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {"name": "cloudsql_search_schema", "description": "Search schema", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                            ]
+                        },
+                    }).encode()
+                if body["method"] == "tools/call":
+                    return 200, json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"content": [{"type": "text", "text": "users(id bigint PK)"}]},
+                    }).encode()
+            return 404, json.dumps({"error": {"code": "NOT_FOUND", "message": "missing", "hint": "check path"}}).encode()
+
+        client = CloudSQLEdgeClient("https://edge.example.com", token="py-tok", opener=fake_opener)
+
+        dr = client.dry_run("DELETE FROM users WHERE id = $1", [1])
+        self.assertTrue(dr["dry_run"])
+        self.assertTrue(dr["rolled_back"])
+
+        vec = client.vector_search("docs", [0.9, 0.1, 0.0], hybrid_query="policy")
+        self.assertEqual(vec["matches"][0]["score"], 0.99)
+
+        adk_tools = load_agent_tools(client)
+        self.assertEqual(len(adk_tools), 1)
+        self.assertEqual(adk_tools[0].__name__, "cloudsql_search_schema")
+        self.assertEqual(adk_tools[0](query="users"), "users(id bigint PK)")
+
+        fn_decls = load_openai_function_tools(client)
+        self.assertEqual(fn_decls[0]["function"]["name"], "cloudsql_search_schema")
+
+        with self.assertRaises(CloudSQLEdgeError) as ctx:
+            client._request("GET", "/v1/does-not-exist")
+        self.assertEqual(ctx.exception.code, "NOT_FOUND")
+        self.assertEqual(ctx.exception.hint, "check path")
+
+
+if __name__ == "__main__":
+    unittest.main()

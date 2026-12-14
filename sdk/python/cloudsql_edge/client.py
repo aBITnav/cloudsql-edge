@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator
+
+
+class CloudSQLEdgeError(RuntimeError):
+    """Structured error returned by a cloudsql-edge gateway."""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        hint: str = "",
+        retryable: bool = False,
+        sqlstate: str = "",
+        request_id: str = "",
+    ) -> None:
+        detail = f"{code}: {message}"
+        if hint:
+            detail += f" (Hint: {hint})"
+        super().__init__(detail)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.retryable = retryable
+        self.sqlstate = sqlstate
+        self.request_id = request_id
+
+
+@dataclass
+class EdgeTransaction:
+    client: CloudSQLEdgeClient
+    tx_id: str
+    read_only: bool
+    expires_at: str
+    _closed: bool = False
+
+    def query(
+        self,
+        sql: str,
+        params: list[Any] | None = None,
+        *,
+        row_format: str = "object",
+        max_rows: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"sql": sql, "params": params or [], "row_format": row_format}
+        if max_rows is not None:
+            payload["max_rows"] = max_rows
+        return self.client._request("POST", f"/v1/tx/{urllib.parse.quote(self.tx_id)}/query", payload)
+
+    def commit(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.client._request("POST", f"/v1/tx/{urllib.parse.quote(self.tx_id)}/commit")
+
+    def rollback(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.client._request("POST", f"/v1/tx/{urllib.parse.quote(self.tx_id)}/rollback")
+
+
+class CloudSQLEdgeClient:
+    """Zero-dependency HTTP/MCP/RAG client for cloudsql-edge (compatible with Google ADK, LangGraph, Cloud Functions)."""
+
+    def __init__(
+        self,
+        url: str,
+        token: str | Callable[[], str] | None = None,
+        *,
+        timeout: float = 15.0,
+        headers: dict[str, str] | None = None,
+        opener: Callable[[urllib.request.Request, float], tuple[int, bytes]] | None = None,
+    ) -> None:
+        if not url:
+            raise ValueError("url is required")
+        self.base_url = url.rstrip("/")
+        self._token = token
+        self.timeout = timeout
+        self._headers = dict(headers or {})
+        self._opener = opener
+
+    def query(
+        self,
+        sql: str,
+        params: list[Any] | None = None,
+        *,
+        mode: str = "auto",
+        row_format: str = "object",
+        max_rows: int | None = None,
+        dry_run: bool = False,
+        cache: dict[str, Any] | None = None,
+        invalidate_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "sql": sql,
+            "params": params or [],
+            "mode": mode,
+            "row_format": row_format,
+        }
+        if max_rows is not None:
+            body["max_rows"] = max_rows
+        if dry_run:
+            body["dry_run"] = True
+        if cache:
+            body["cache"] = cache
+        if invalidate_tags:
+            body["invalidate_tags"] = invalidate_tags
+        return self._request("POST", "/v1/query", body)
+
+    def dry_run(self, sql: str, params: list[Any] | None = None) -> dict[str, Any]:
+        return self.query(sql, params, dry_run=True)
+
+    def batch(self, statements: list[dict[str, Any]], *, atomic: bool = True, read_only: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/v1/batch", {"atomic": atomic, "read_only": read_only, "statements": statements})
+
+    @contextmanager
+    def transaction(self, *, read_only: bool = False, isolation: str | None = None) -> Iterator[EdgeTransaction]:
+        body: dict[str, Any] = {"read_only": read_only}
+        if isolation:
+            body["isolation"] = isolation
+        created = self._request("POST", "/v1/tx/begin", body)
+        tx = EdgeTransaction(
+            client=self,
+            tx_id=created["tx_id"],
+            read_only=bool(created.get("read_only", False)),
+            expires_at=str(created.get("expires_at", "")),
+        )
+        try:
+            yield tx
+            tx.commit()
+        except Exception:
+            try:
+                tx.rollback()
+            except Exception:
+                pass
+            raise
+
+    def search_schema(self, query: str, *, limit: int = 8, neighbors: bool = True) -> dict[str, Any]:
+        qs = urllib.parse.urlencode({"q": query, "limit": limit, "neighbors": "true" if neighbors else "false"})
+        return self._request("GET", f"/v1/schema/search?{qs}")
+
+    def vector_search(
+        self,
+        collection: str,
+        embedding: list[float],
+        *,
+        hybrid_query: str | None = None,
+        filter: dict[str, Any] | None = None,
+        top_k: int = 10,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"collection": collection, "embedding": embedding, "top_k": top_k}
+        if hybrid_query:
+            body["hybrid_query"] = hybrid_query
+        if filter:
+            body["filter"] = filter
+        return self._request("POST", "/v1/vector/search", body)
+
+    def advisors(self, limit: int = 10) -> dict[str, Any]:
+        return self._request("GET", f"/v1/advisors?limit={limit}")
+
+    def list_approvals(self, status: str | None = None) -> dict[str, Any]:
+        qs = f"?status={urllib.parse.quote(status)}" if status else ""
+        return self._request("GET", f"/v1/approvals{qs}")
+
+    def approve_proposal(self, approval_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/approve")
+
+    def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
+        return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
+
+    def mcp(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        resp = self._request("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+        if "error" in resp and resp["error"]:
+            err = resp["error"]
+            raise CloudSQLEdgeError(400, f"MCP_{err.get('code')}", str(err.get("message", "MCP error")))
+        return resp.get("result")
+
+    def _resolve_token(self) -> str | None:
+        if self._token is None:
+            return None
+        return self._token() if callable(self._token) else self._token
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        url = f"{self.base_url}{path}"
+        headers = {"Accept": "application/json", **self._headers}
+        data: bytes | None = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        token = self._resolve_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+
+        if self._opener is not None:
+            status, raw = self._opener(req, self.timeout)
+        else:
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    status = resp.status
+                    raw = resp.read()
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                raw = exc.read()
+
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        if status >= 400:
+            err = parsed.get("error", {}) if isinstance(parsed, dict) else {}
+            raise CloudSQLEdgeError(
+                status=status,
+                code=str(err.get("code", f"HTTP_{status}")),
+                message=str(err.get("message", "request failed")),
+                hint=str(err.get("hint", "")),
+                retryable=bool(err.get("retryable", False)),
+                sqlstate=str(err.get("sqlstate", "")),
+                request_id=str(err.get("request_id", "")),
+            )
+        return parsed
