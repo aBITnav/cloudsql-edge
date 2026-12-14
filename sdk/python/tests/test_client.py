@@ -2,7 +2,14 @@ import json
 import unittest
 import urllib.request
 
-from cloudsql_edge import CloudSQLEdgeClient, CloudSQLEdgeError, load_agent_tools, load_openai_function_tools
+from cloudsql_edge import (
+    CloudSQLEdgeClient,
+    CloudSQLEdgeError,
+    CloudSQLEdgeMemoryService,
+    CloudSQLEdgeSessionService,
+    load_agent_tools,
+    load_openai_function_tools,
+)
 
 
 class TestCloudSQLEdgePythonSDK(unittest.TestCase):
@@ -32,6 +39,30 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
                 return 200, json.dumps({"enabled": True, "regressions": [], "baselines": []}).encode()
             if "/v1/approvals/apr_1/card" in req.full_url:
                 return 200, json.dumps({"method": "elicitation/create"}).encode()
+            if req.full_url.endswith("/a2a"):
+                return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"id": "a2a_1", "status": {"state": "completed"}}}).encode()
+            if req.full_url.endswith("/v1/memory"):
+                return 201, json.dumps({"memory_id": "mem_1", "content": body.get("content", "")}).encode()
+            if req.full_url.endswith("/v1/memory/search"):
+                return 200, json.dumps({"entries": [{"memory_id": "mem_1", "score": 0.98}], "count": 1}).encode()
+            if "/v1/memory/mem_1" in req.full_url:
+                return 200, json.dumps({"deleted": True}).encode()
+            if req.full_url.endswith("/v1/sessions"):
+                return 201, json.dumps({"session_id": "sess_1", "events": []}).encode()
+            if "/v1/sessions/sess_1/events" in req.full_url:
+                return 200, json.dumps({"session_id": "sess_1", "events": [{"author": "user", "content": "hi"}]}).encode()
+            if "/v1/sessions/sess_1" in req.full_url:
+                return 200, json.dumps({"session_id": "sess_1", "deleted": req.get_method() == "DELETE"}).encode()
+            if req.full_url.endswith("/v1/federated/query"):
+                return 200, json.dumps({"rows": [{"total": 42}], "row_count": 1}).encode()
+            if "/v1/finops/attribution" in req.full_url:
+                return 200, json.dumps({"group_by": "tenant", "buckets": [{"key": "acme"}]}).encode()
+            if req.full_url.endswith("/v1/advisors/indexes"):
+                return 200, json.dumps({"recommendations": [{"ddl": "CREATE INDEX CONCURRENTLY ..."}]}).encode()
+            if req.full_url.endswith("/v1/jobs/dispatch"):
+                return 202, json.dumps({"task_name": "projects/p/tasks/1"}).encode()
+            if req.full_url.endswith("/v1/sandboxes/sbx_123/anonymize"):
+                return 200, json.dumps({"sandbox_id": "sbx_123", "columns_scrubbed": ["users.email"]}).encode()
             if req.full_url.endswith("/mcp"):
                 if body["method"] == "tasks/create":
                     return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"task_id": "task_99", "status": "queued"}}).encode()
@@ -89,6 +120,29 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
         self.assertEqual(t_created["task_id"], "task_99")
         t_polled = client.mcp_task_get("task_99")
         self.assertEqual(t_polled["status"], "completed")
+
+        # v3.0 A2A, ADK Session/Memory Services, Federated BigQuery, FinOps, Index Advisor & Sandbox Anonymizer
+        a2a_res = client.a2a_send("Run KPI active_users")
+        self.assertEqual(a2a_res["status"]["state"], "completed")
+
+        mem_svc = CloudSQLEdgeMemoryService(client)
+        stored = mem_svc.add_memory("User prefers USD", user_id="u1")
+        self.assertEqual(stored["memory_id"], "mem_1")
+        self.assertEqual(len(mem_svc.search_memory("USD", user_id="u1")), 1)
+        self.assertTrue(mem_svc.forget_memory("mem_1", user_id="u1")["deleted"])
+
+        sess_svc = CloudSQLEdgeSessionService(client, app_name="billing-agent")
+        sess = sess_svc.create_session("u1", {"currency": "USD"})
+        self.assertEqual(sess["session_id"], "sess_1")
+        appended = sess_svc.append_event("sess_1", author="user", content="hi", user_id="u1")
+        self.assertEqual(len(appended["events"]), 1)
+        self.assertTrue(sess_svc.delete_session("sess_1", user_id="u1")["deleted"])
+
+        self.assertEqual(client.federated_query("SELECT 42")["row_count"], 1)
+        self.assertEqual(client.finops_report()["buckets"][0]["key"], "acme")
+        self.assertEqual(len(client.recommend_indexes()["recommendations"]), 1)
+        self.assertIn("tasks/1", client.dispatch_job("/v1/query", {"sql": "SELECT 1"})["task_name"])
+        self.assertIn("users.email", client.anonymize_sandbox("sbx_123")["columns_scrubbed"])
 
         adk_tools = load_agent_tools(client)
         self.assertEqual(len(adk_tools), 1)

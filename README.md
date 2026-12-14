@@ -1,6 +1,6 @@
 # cloudsql-edge
 
-**Enterprise Serverless HTTP Data API, Auto-REST & GraphQL, Edge ORM & WebSocket Drivers, Postgres CDC Realtime SSE, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
+**Enterprise Serverless HTTP Data API, Auto-REST & GraphQL, Google A2A Data Agent, Agent Memory Bank & ADK Sessions, Postgres CDC + Eventarc, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
@@ -56,9 +56,23 @@ flowchart TD
 
 ---
 
-## Feature Matrix (v0.1 – v2.0 Enterprise & MCP 2026 Platform)
+## Feature Matrix (v0.1 – v3.0 GCP-Native & Agentic Platform)
 
-### 0. What's New in v2.0 (MCP 2026, GraphQL, CDC & Enterprise Governance)
+### What's New in v3.0 (Google Cloud Agentic & Enterprise Infrastructure)
+- **Native Google Agent2Agent (`A2A`) Protocol (`GET /.well-known/agent.json`, `POST /a2a`):** Exposes `cloudsql-edge` as a governed A2A specialist data agent (`tasks/send`, SSE `tasks/sendSubscribe`, `tasks/get`, `tasks/cancel`) delegable directly from Google ADK `RemoteA2aAgent` & Vertex AI Agent Engine.
+- **Managed Agent Memory Bank & ADK Sessions (`/v1/memory/*`, `/v1/sessions/*`, `CloudSQLEdgeSessionService`, `CloudSQLEdgeMemoryService`):** Tenant-isolated Working/Episodic/Semantic memory with time-decay hybrid retrieval, automatic PII & prompt-injection poisoning scrub, and drop-in Python ADK services.
+- **Tenant-Isolated Vector Semantic Cache (`cache.semantic`):** Serves conceptually identical repeat agent RAG queries (`cosine >= 0.95`) in `<2ms` (`X-CloudSQL-Cache: SEMANTIC_HIT`, `X-CloudSQL-Semantic-Score`) strictly within the caller's tenant boundary.
+- **Google Cloud IAP ES256 JWT Verification → Automatic RLS (`auth.iap`):** Cryptographically verifies `X-Goog-IAP-JWT-Assertion` (ECDSA P-256 + cached Google IAP JWKS) and maps `email`/`hd`/`sub` directly into Cloud SQL `SET LOCAL` RLS & RYOW.
+- **Zero-Downtime Hot-Reload & Secret Manager Dual-Key Rotation:** Live signing-key rotation via `SIGHUP`, `POST /v1/admin/reload`, or public Google Secret Manager REST v1 polling with dual-key overlap windows.
+- **Multi-Read-Replica Lag-Weighted Pool (`read_replica_instances`):** Balances reads across N replicas using live `ReplicaLagMS` + EWMA latency scoring and automatic circuit-breaking fallback.
+- **CloudEvents v1.0 / Eventarc & Cloud Tasks Async Dispatcher (`POST /v1/cloudevents`, `POST /v1/jobs/dispatch`):** Emits binary CloudEvents v1.0 from CDC to Eventarc, handles inbound Eventarc triggers, and queues durable retryable jobs via Google Cloud Tasks REST v2.
+- **Backup-Verified Online Migration Runner (`cloudsql-edge migrate`, `POST /v1/migrations/run`):** Verifies automated backups & PITR via public `sqladmin/v1` (or triggers an on-demand pre-migration backup), catches non-`CONCURRENTLY` lock hazards, and enforces `SET LOCAL lock_timeout`.
+- **Federated Cloud SQL ↔ BigQuery Bridge (`POST /v1/federated/query`, `cloudsql_federated_query`):** Read-only BigQuery REST v2 queries with `maximumBytesBilled` caps, verified `@tenant_id` parameter injection, and conditional PII DDM.
+- **Agentic FinOps & Chargeback Attribution (`GET /v1/finops/attribution`, `cloudsql_finops_report`):** Tracks DB duration, rows scanned, embedding calls, cache savings, and estimated USD by `tenant`, `principal`, or `X-CloudSQL-Workflow-Id` (JSON & CSV export).
+- **PII-Safe Synthetic Seed Generator & PITR Sandbox Anonymizer (`cloudsql-edge seed`, `POST /v1/sandboxes/{id}/anonymize`):** FK-topologically-ordered synthetic fixture generator + strict sandbox-only (`sbx_*`) in-place PII anonymizer (hard-refuses primary production DBs).
+- **Google Cloud DLP Adapter & Index Recommendation Engine (`GET /v1/advisors/indexes`, `cloudsql_recommend_indexes`):** Pluggable Cloud DLP REST v2 `content:deidentify` for HIPAA/PCI infoTypes + synthesized `CREATE INDEX CONCURRENTLY` DDL recommendations.
+
+### 0. Highlights from v2.0 (MCP 2026, GraphQL, CDC & Enterprise Governance)
 - **MCP 2026 OAuth 2.1 Resource Server (`RFC 9728` + `RFC 8707`):** `GET /.well-known/oauth-protected-resource`, RFC 9728 `WWW-Authenticate` discovery headers, and strict `aud` resource-indicator binding (`--aud` on `token mint`).
 - **Full MCP 2026 Primitives (`2026-07-28`):** `resources/list`, `resources/templates/list`, `resources/read` (`cloudsql://schema/{table}`, `cloudsql://metrics/{name}`, `cloudsql://plans/regressions`), curated DBA/analyst `prompts/*`, durable asynchronous **`tasks/*`** (`tasks/create`, `tasks/get`, `tasks/list`, `tasks/cancel`), stateless `Mcp-Method`/`Mcp-Name` headers, and **ChatOps / MCP Elicitation** approval cards (`GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback`).
 - **Auto-Generated GraphQL Endpoint (`POST /v1/graphql`):** Schema-driven queries, Relay cursor connections, DataLoader-style batched FK joins (zero N+1), introspection, depth/complexity caps, and mutations over allowlisted `rest.entities` with RLS & conditional DDM.
@@ -125,6 +139,10 @@ TOKEN=$(./bin/cloudsql-edge token mint \
 
 # Live schema codegen for Drizzle ORM, Python TypedDict, TypeScript, or OpenAPI 3.1
 ./bin/cloudsql-edge codegen --from-live --engine mock --lang drizzle
+
+# Backup-verified online migration dry-run & PII-free FK-ordered synthetic seed generator
+./bin/cloudsql-edge migrate --files "migrations/*.sql" --verify-backup --lock-timeout 3s --dry-run
+./bin/cloudsql-edge seed --engine mock --rows 5 --out fixtures/seed.sql
 ```
 ```yaml
 # In .github/workflows/sql-gate.yml

@@ -13,7 +13,10 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/finops"
+	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
+	"github.com/aBITnav/cloudsql-edge/internal/memory"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
@@ -43,6 +46,9 @@ type Server struct {
 	sandboxMgr  *sandbox.Manager
 	planMonitor *guardrails.PlanMonitor
 	tasks       *TaskManager
+	memStore    *memory.Store
+	bqFed       *gcp.BigQueryFederatedClient
+	finops      *finops.Tracker
 	custom      map[string]config.MCPToolSpec
 	vecCols     map[string]config.VectorCollectionConfig
 }
@@ -104,6 +110,13 @@ func (s *Server) SetPlanMonitor(pm *guardrails.PlanMonitor) {
 	if pm != nil {
 		s.planMonitor = pm
 	}
+}
+
+// SetV3Services attaches optional v3.0 Memory Bank, Federated BigQuery, and FinOps services to MCP.
+func (s *Server) SetV3Services(mem *memory.Store, bq *gcp.BigQueryFederatedClient, fo *finops.Tracker) {
+	s.memStore = mem
+	s.bqFed = bq
+	s.finops = fo
 }
 
 type rpcRequest struct {
@@ -570,6 +583,83 @@ func (s *Server) listTools() []toolDefinition {
 			Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
 		})
 	}
+	if s.memStore != nil {
+		tools = append(tools,
+			toolDefinition{
+				Name:        "cloudsql_memory_put",
+				Description: "Store a tenant-isolated Working/Episodic/Semantic memory entry (PII & prompt-injection directives scrubbed automatically).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"content": map[string]any{"type": "string", "description": "Memory text to remember"},
+						"tier":    map[string]any{"type": "string", "enum": []string{"working", "episodic", "semantic"}},
+					},
+					"required": []string{"content"},
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_memory_search",
+				Description: "Search tenant-isolated agent memory using time-decayed semantic + keyword retrieval.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string"},
+						"tier":  map[string]any{"type": "string"},
+						"top_k": map[string]any{"type": "integer"},
+					},
+					"required": []string{"query"},
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+			},
+			toolDefinition{
+				Name:        "cloudsql_memory_forget",
+				Description: "Delete a specific memory entry owned by the caller.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"memory_id": map[string]any{"type": "string"},
+					},
+					"required": []string{"memory_id"},
+				},
+				Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true},
+			},
+		)
+	}
+	if s.bqFed != nil {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_federated_query",
+			Description: "Execute a governed read-only BigQuery / EXTERNAL_QUERY analytical query with verified @tenant_id injection and byte caps.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"sql":              map[string]any{"type": "string"},
+					"max_bytes_billed": map[string]any{"type": "integer"},
+				},
+				"required": []string{"sql"},
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		})
+	}
+	if s.finops != nil {
+		tools = append(tools, toolDefinition{
+			Name:        "cloudsql_finops_report",
+			Description: "Inspect Agentic FinOps cost & cache-savings attribution grouped by tenant, principal, or workflow.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"group_by": map[string]any{"type": "string", "enum": []string{"tenant", "principal", "workflow"}},
+				},
+			},
+			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+		})
+	}
+	tools = append(tools, toolDefinition{
+		Name:        "cloudsql_recommend_indexes",
+		Description: "Synthesize zero-downtime CREATE INDEX CONCURRENTLY DDL recommendations from FK metadata, slow queries, and EXPLAIN plan regressions.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false},
+	})
 
 	// Append operator-configured declarative tools (hiding claim-injected authenticated params from LLM schema!).
 	for _, spec := range s.cfg.Tools {
@@ -920,6 +1010,79 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 			return errToolResult("REVERT_FAILED", err.Error(), "Ensure the proposal was approved and defines revert_sql.")
 		}
 		return okToolResult(prop, false)
+
+	case "cloudsql_memory_put":
+		if s.memStore == nil {
+			return errToolResult("MEMORY_DISABLED", "agent memory bank is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		content, _ := p.Arguments["content"].(string)
+		tierStr, _ := p.Arguments["tier"].(string)
+		entry, err := s.memStore.Put(qCtx, tenant, principal.Subject, memory.Tier(tierStr), content, nil, 0)
+		if err != nil {
+			return errToolResult("MEMORY_ERROR", err.Error(), "")
+		}
+		return okToolResult(entry, false)
+
+	case "cloudsql_memory_search":
+		if s.memStore == nil {
+			return errToolResult("MEMORY_DISABLED", "agent memory bank is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		q, _ := p.Arguments["query"].(string)
+		tierStr, _ := p.Arguments["tier"].(string)
+		topK := 5
+		if tk, ok := p.Arguments["top_k"].(float64); ok && tk > 0 {
+			topK = int(tk)
+		}
+		entries, err := s.memStore.Search(qCtx, tenant, principal.Subject, q, memory.Tier(tierStr), topK)
+		if err != nil {
+			return errToolResult("MEMORY_ERROR", err.Error(), "")
+		}
+		return okToolResult(map[string]any{"entries": entries, "count": len(entries)}, s.guardrails.PII.FenceMCPOutput)
+
+	case "cloudsql_memory_forget":
+		if s.memStore == nil {
+			return errToolResult("MEMORY_DISABLED", "agent memory bank is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		id, _ := p.Arguments["memory_id"].(string)
+		if err := s.memStore.Forget(tenant, principal.Subject, id); err != nil {
+			return errToolResult("MEMORY_NOT_FOUND", err.Error(), "")
+		}
+		return okToolResult(map[string]any{"deleted": true, "memory_id": id}, false)
+
+	case "cloudsql_federated_query":
+		if s.bqFed == nil {
+			return errToolResult("BIGQUERY_DISABLED", "bigquery federated bridge is disabled", "")
+		}
+		tenant, _ := principal.ClaimValue("tenant_id")
+		sqlText, _ := p.Arguments["sql"].(string)
+		var maxBytes int64
+		if mb, ok := p.Arguments["max_bytes_billed"].(float64); ok {
+			maxBytes = int64(mb)
+		}
+		res, err := s.bqFed.Query(qCtx, tenant, gcp.FederatedQueryRequest{SQL: sqlText, MaxBytesBilled: maxBytes})
+		if err != nil {
+			return errToolResult("FEDERATED_QUERY_ERROR", err.Error(), "")
+		}
+		return s.formatQueryToolResultFor(principal, res)
+
+	case "cloudsql_finops_report":
+		if s.finops == nil {
+			return errToolResult("FINOPS_DISABLED", "finops tracking is not configured", "")
+		}
+		gb, _ := p.Arguments["group_by"].(string)
+		if gb == "" {
+			gb = "tenant"
+		}
+		return okToolResult(map[string]any{"group_by": gb, "buckets": s.finops.Report(gb)}, false)
+
+	case "cloudsql_recommend_indexes":
+		fks, _ := s.engine.ForeignKeys(qCtx)
+		slow, _ := s.engine.SlowQueries(qCtx, 15)
+		recs := guardrails.RecommendIndexes(s.engine.Dialect(), fks, slow, s.planMonitor.Regressions())
+		return okToolResult(map[string]any{"dialect": s.engine.Dialect(), "recommendations": recs}, false)
 	}
 
 	// Declarative custom tools (with Authenticated Parameters & optional 2-Phase Human Approval!)

@@ -58,6 +58,12 @@ type Config struct {
 	Realtime     RealtimeConfig            `yaml:"realtime"`      // Postgres LISTEN/NOTIFY SSE & CDC bridge
 	REST         RESTConfig                `yaml:"rest"`          // Declarative Auto-REST CRUD
 	GraphQL      GraphQLConfig             `yaml:"graphql"`       // Auto-generated GraphQL over allowlisted entities
+	A2A          A2AConfig                 `yaml:"a2a"`           // Google Agent2Agent (A2A) protocol specialist agent
+	Memory       MemoryConfig              `yaml:"memory"`        // Managed Agent Memory Bank & ADK Sessions
+	CloudTasks   CloudTasksConfig          `yaml:"cloud_tasks"`   // Async durable job dispatcher (Cloud Tasks REST v2)
+	Migrations   MigrationsConfig          `yaml:"migrations"`    // Backup-verified online DDL migration runner
+	BigQuery     BigQueryFederatedConfig   `yaml:"bigquery"`      // Governed Cloud SQL <-> BigQuery federated bridge
+	FinOps       FinOpsConfig              `yaml:"finops"`        // Agentic FinOps & chargeback attribution
 	PGWire       PGWireConfig              `yaml:"pgwire"`        // Governed PostgreSQL v3 wire listener
 	Tracing      TracingConfig             `yaml:"tracing"`       // OpenTelemetry tracing & OTLP exporter
 	Audit        AuditConfig               `yaml:"audit"`
@@ -104,15 +110,75 @@ type SandboxConfig struct {
 	MockMode       bool          `yaml:"mock_mode"`
 }
 
-// RealtimeConfig configures SSE push streams and live Postgres LISTEN/NOTIFY + CDC fan-out.
+// RealtimeConfig configures SSE push streams and live Postgres LISTEN/NOTIFY + CDC + Eventarc fan-out.
 type RealtimeConfig struct {
 	Enabled           bool          `yaml:"enabled"`
 	AllowedChannels   []string      `yaml:"allowed_channels"`
 	MaxSubscribers    int           `yaml:"max_subscribers"`
 	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`
-	PostgresListen    bool          `yaml:"postgres_listen"` // Bridge live Postgres LISTEN/NOTIFY into SSE/webhooks
-	CDCWebhookURL     string        `yaml:"cdc_webhook_url"` // Optional webhook receiving CDC/NOTIFY events
-	PubSubEndpoint    string        `yaml:"pubsub_endpoint"` // Optional Google Cloud Pub/Sub REST publish URL
+	PostgresListen    bool          `yaml:"postgres_listen"`   // Bridge live Postgres LISTEN/NOTIFY into SSE/webhooks
+	CDCWebhookURL     string        `yaml:"cdc_webhook_url"`   // Optional webhook receiving CDC/NOTIFY events
+	PubSubEndpoint    string        `yaml:"pubsub_endpoint"`   // Optional Google Cloud Pub/Sub REST publish URL
+	EventarcEndpoint  string        `yaml:"eventarc_endpoint"` // Optional Eventarc CloudEvents v1.0 HTTP sink
+}
+
+// A2AConfig configures the native Google Agent2Agent (A2A) protocol endpoint (/.well-known/agent.json & /a2a).
+type A2AConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	AgentName   string `yaml:"agent_name"`
+	Description string `yaml:"description"`
+	ProviderOrg string `yaml:"provider_org"`
+}
+
+// MemoryConfig configures tenant-isolated Working/Episodic/Semantic Agent Memory Bank & ADK Sessions.
+type MemoryConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	DefaultTTL          time.Duration `yaml:"default_ttl"`
+	MaxEntriesPerTenant int           `yaml:"max_entries_per_tenant"`
+	DecayLambdaPerHour  float64       `yaml:"decay_lambda_per_hour"`
+	ScrubPoisoning      bool          `yaml:"scrub_poisoning"`
+}
+
+// CloudTasksConfig configures durable async SQL/agent job dispatch via Google Cloud Tasks REST v2.
+type CloudTasksConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	Project          string `yaml:"project"`
+	Location         string `yaml:"location"`
+	Queue            string `yaml:"queue"`
+	TargetBaseURL    string `yaml:"target_base_url"`
+	ServiceAccount   string `yaml:"service_account"`
+	EndpointOverride string `yaml:"endpoint_override"`
+	MockMode         bool   `yaml:"mock_mode"`
+}
+
+// MigrationsConfig configures the Cloud SQL backup-verified online schema migration runner.
+type MigrationsConfig struct {
+	Enabled        bool          `yaml:"enabled"`
+	Project        string        `yaml:"project"`
+	Instance       string        `yaml:"instance"`
+	MaxBackupAge   time.Duration `yaml:"max_backup_age"`
+	LockTimeout    time.Duration `yaml:"lock_timeout"`
+	StmtTimeout    time.Duration `yaml:"statement_timeout"`
+	RequirePITR    bool          `yaml:"require_pitr"`
+	MockBackupMode bool          `yaml:"mock_backup_mode"`
+}
+
+// BigQueryFederatedConfig configures the governed read-only Cloud SQL <-> BigQuery federated query bridge.
+type BigQueryFederatedConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	Project          string `yaml:"project"`
+	Location         string `yaml:"location"`
+	MaxBytesBilled   int64  `yaml:"max_bytes_billed"`
+	EndpointOverride string `yaml:"endpoint_override"`
+	MockMode         bool   `yaml:"mock_mode"`
+}
+
+// FinOpsConfig configures per-tenant / per-agent / per-workflow cost attribution & chargeback estimates.
+type FinOpsConfig struct {
+	Enabled            bool    `yaml:"enabled"`
+	USDPerDBSecond     float64 `yaml:"usd_per_db_second"`
+	USDPerMillionRows  float64 `yaml:"usd_per_million_rows"`
+	USDPer1KEmbeddings float64 `yaml:"usd_per_1k_embeddings"`
 }
 
 // GraphQLConfig configures the opt-in auto-generated GraphQL endpoint over allowlisted REST entities.
@@ -183,17 +249,19 @@ type RLSConfig struct {
 
 // DatabaseConfig configures Cloud SQL (or direct DSN / mock) connectivity and pooling.
 type DatabaseConfig struct {
-	Engine              EngineKind    `yaml:"engine"`
-	Instance            string        `yaml:"instance"`              // project:region:instance
-	ReadReplicaInstance string        `yaml:"read_replica_instance"` // optional read replica
-	Database            string        `yaml:"database"`
-	User                string        `yaml:"user"`
-	Password            string        `yaml:"password"`
-	IAMAuth             bool          `yaml:"iam_auth"`
-	IPType              IPType        `yaml:"ip_type"`
-	LazyRefresh         bool          `yaml:"lazy_refresh"` // recommended on Cloud Run
-	DirectDSN           string        `yaml:"direct_dsn"`   // optional direct TCP DSN for local dev/CI
-	ReadReplicaDSN      string        `yaml:"read_replica_dsn"`
+	Engine               EngineKind    `yaml:"engine"`
+	Instance             string        `yaml:"instance"`               // project:region:instance
+	ReadReplicaInstance  string        `yaml:"read_replica_instance"`  // optional single read replica
+	ReadReplicaInstances []string      `yaml:"read_replica_instances"` // optional N-replica pool for lag-weighted routing
+	Database             string        `yaml:"database"`
+	User                 string        `yaml:"user"`
+	Password             string        `yaml:"password"`
+	IAMAuth              bool          `yaml:"iam_auth"`
+	IPType               IPType        `yaml:"ip_type"`
+	LazyRefresh          bool          `yaml:"lazy_refresh"` // recommended on Cloud Run
+	DirectDSN            string        `yaml:"direct_dsn"`   // optional direct TCP DSN for local dev/CI
+	ReadReplicaDSN       string        `yaml:"read_replica_dsn"`
+	ReadReplicaDSNs      []string      `yaml:"read_replica_dsns"` // optional N-replica direct DSNs
 	AutoReadSplit       bool          `yaml:"auto_read_split"`
 	MaxReplicaLagMS     int64         `yaml:"max_replica_lag_ms"` // Fall back to primary if replica lag exceeds threshold
 	RYOWWindow          time.Duration `yaml:"ryow_window"`        // Read-Your-Own-Writes primary stickiness window
@@ -216,20 +284,43 @@ type OAuth21Config struct {
 	RequireResourceAudience bool     `yaml:"require_resource_audience"` // Strictly require JWT aud/resource == ResourceURL
 }
 
-// AuthConfig configures edge token signing, Google OIDC, OAuth 2.1 metadata, and static API keys.
+// IAPConfig configures Google Cloud Identity-Aware Proxy (IAP) ES256 JWT verification -> automatic RLS.
+type IAPConfig struct {
+	Enabled         bool              `yaml:"enabled"`
+	Audience        string            `yaml:"audience"` // e.g. /projects/<num>/global/backendServices/<id>
+	AllowedDomains  []string          `yaml:"allowed_domains"`
+	DefaultScopes   []string          `yaml:"default_scopes"`
+	DefaultReadOnly bool              `yaml:"default_read_only"`
+	JWKSURL         string            `yaml:"jwks_url"`
+	ClaimMapping    map[string]string `yaml:"claim_mapping"`
+}
+
+// SecretRotationConfig configures zero-downtime Google Secret Manager polling with dual-key overlap.
+type SecretRotationConfig struct {
+	Enabled          bool          `yaml:"enabled"`
+	Project          string        `yaml:"project"`
+	SecretName       string        `yaml:"secret_name"`
+	PollInterval     time.Duration `yaml:"poll_interval"`
+	GraceWindow      time.Duration `yaml:"grace_window"`
+	EndpointOverride string        `yaml:"endpoint_override"`
+}
+
+// AuthConfig configures edge token signing, Google OIDC, IAP, OAuth 2.1 metadata, secret rotation, and static API keys.
 type AuthConfig struct {
-	AllowInsecureDev bool              `yaml:"allow_insecure_dev"`
-	Issuer           string            `yaml:"issuer"`
-	SigningKeys      []SigningKey      `yaml:"signing_keys"`
-	OIDC             OIDCConfig        `yaml:"oidc"`
-	OAuth21          OAuth21Config     `yaml:"oauth21"`
-	APIKeys          []StaticAPIKeyCfg `yaml:"api_keys"`
+	AllowInsecureDev bool                 `yaml:"allow_insecure_dev"`
+	Issuer           string               `yaml:"issuer"`
+	SigningKeys      []SigningKey         `yaml:"signing_keys"`
+	OIDC             OIDCConfig           `yaml:"oidc"`
+	IAP              IAPConfig            `yaml:"iap"`
+	OAuth21          OAuth21Config        `yaml:"oauth21"`
+	SecretRotation   SecretRotationConfig `yaml:"secret_rotation"`
+	APIKeys          []StaticAPIKeyCfg    `yaml:"api_keys"`
 }
 
 // SigningKey holds an HMAC-SHA256 signing key identified by KeyID for zero-downtime key rotation.
 type SigningKey struct {
-	KeyID  string `yaml:"key_id"`
-	Secret string `yaml:"secret"`
+	KeyID  string `yaml:"key_id" json:"key_id"`
+	Secret string `yaml:"secret" json:"secret"`
 }
 
 // OIDCConfig configures Google Cloud IAM / OIDC identity token verification.
@@ -304,7 +395,16 @@ type ColumnPolicy struct {
 	When   string `yaml:"when"`   // Optional ABAC expression (e.g. "attr.role != 'billing_admin'")
 }
 
-// PIIConfig configures middleware PII redaction, column policies, and prompt-injection fencing.
+// DLPConfig configures optional Google Cloud DLP (Sensitive Data Protection) REST v2 de-identification.
+type DLPConfig struct {
+	Enabled          bool     `yaml:"enabled"`
+	Project          string   `yaml:"project"`
+	InfoTypes        []string `yaml:"info_types"`
+	EndpointOverride string   `yaml:"endpoint_override"`
+	BearerToken      string   `yaml:"bearer_token"`
+}
+
+// PIIConfig configures middleware PII redaction, column policies, Cloud DLP adapter, and prompt-injection fencing.
 type PIIConfig struct {
 	Enabled        bool           `yaml:"enabled"`
 	ApplyToHTTP    bool           `yaml:"apply_to_http"`
@@ -312,6 +412,7 @@ type PIIConfig struct {
 	ScrubPatterns  bool           `yaml:"scrub_patterns"`   // scrub SSNs, credit cards, JWTs, cloud keys
 	FenceMCPOutput bool           `yaml:"fence_mcp_output"` // wrap MCP data in <untrusted_database_rows>
 	HashSalt       string         `yaml:"hash_salt"`
+	DLP            DLPConfig      `yaml:"dlp"`
 	Columns        []ColumnPolicy `yaml:"columns"`
 }
 
@@ -363,16 +464,25 @@ type ApprovalsConfig struct {
 	WebhookURL         string        `yaml:"webhook_url"`
 }
 
-// CacheConfig configures the regional SWR read-through query cache with optional Redis/Memorystore backing.
-type CacheConfig struct {
+// SemanticCacheConfig configures tenant-isolated vector cosine-similarity caching for repeat agent RAG queries.
+type SemanticCacheConfig struct {
 	Enabled       bool          `yaml:"enabled"`
-	Backend       string        `yaml:"backend"` // "memory" (default) | "redis"
-	RedisAddr     string        `yaml:"redis_addr"`
-	RedisPassword string        `yaml:"redis_password"`
-	RedisDB       int           `yaml:"redis_db"`
+	MinSimilarity float64       `yaml:"min_similarity"`
 	MaxEntries    int           `yaml:"max_entries"`
-	DefaultTTL    time.Duration `yaml:"default_ttl"`
-	DefaultSWR    time.Duration `yaml:"default_swr"`
+	TTL           time.Duration `yaml:"ttl"`
+}
+
+// CacheConfig configures the regional SWR read-through query cache with optional Redis/Memorystore & semantic cache.
+type CacheConfig struct {
+	Enabled       bool                `yaml:"enabled"`
+	Backend       string              `yaml:"backend"` // "memory" (default) | "redis"
+	RedisAddr     string              `yaml:"redis_addr"`
+	RedisPassword string              `yaml:"redis_password"`
+	RedisDB       int                 `yaml:"redis_db"`
+	MaxEntries    int                 `yaml:"max_entries"`
+	DefaultTTL    time.Duration       `yaml:"default_ttl"`
+	DefaultSWR    time.Duration       `yaml:"default_swr"`
+	Semantic      SemanticCacheConfig `yaml:"semantic"`
 }
 
 // VectorCollectionConfig defines an RLS-aware pgvector + optional FTS hybrid collection.
@@ -821,7 +931,7 @@ func (c Config) Validate() error {
 	}
 
 	// Auth invariants
-	hasAuthMethod := len(c.Auth.SigningKeys) > 0 || len(c.Auth.APIKeys) > 0 || c.Auth.OIDC.Enabled
+	hasAuthMethod := len(c.Auth.SigningKeys) > 0 || len(c.Auth.APIKeys) > 0 || c.Auth.OIDC.Enabled || c.Auth.IAP.Enabled
 	if c.Auth.AllowInsecureDev && c.Environment == "production" {
 		errs = append(errs, errors.New("auth.allow_insecure_dev cannot be enabled when environment=production"))
 	}

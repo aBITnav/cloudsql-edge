@@ -4,7 +4,17 @@ This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready
 
 ## Repository Map
 
-- `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve --pg-wire-listen`, `token mint --aud --attr --allowed-db`, `token verify`, `codegen --from-live --lang ts|drizzle|python|openapi`, `init`, `gate --baseline`, `eval --suite`, `validate-config`, `version`).
+- `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve --pg-wire-listen` + `SIGHUP` hot-reload, `token mint --aud --attr --allowed-db`, `token verify`, `codegen --from-live --lang ts|drizzle|python|openapi`, `init`, `gate --baseline`, `eval --suite`, `migrate --verify-backup`, `seed`, `validate-config`, `version`).
+- `internal/a2a/` — Native Google Agent2Agent (`A2A`) protocol specialist data agent (`GET /.well-known/agent.json`, `POST /a2a` with `tasks/send` and SSE `tasks/sendSubscribe`).
+- `internal/memory/` — Tenant-isolated Working/Episodic/Semantic Agent Memory Bank (time-decay hybrid retrieval + PII/prompt-injection poisoning scrub) & ADK Session persistence.
+- `internal/cache/semantic.go` — Tenant-isolated cosine-similarity Semantic Cache (`X-CloudSQL-Cache: SEMANTIC_HIT`).
+- `internal/auth/iap.go` — Cryptographic Google Cloud IAP ES256 (`X-Goog-IAP-JWT-Assertion`) verifier → automatic RLS claims, plus thread-safe dual-key `SwapSigningKeys`/`RotateSigningKey`.
+- `internal/db/replica_pool.go` — Multi-Read-Replica lag-weighted + EWMA-latency pool router with automatic circuit breaking.
+- `internal/gcp/` — Public GCP REST v1/v2 adapters: Secret Manager rotation watcher (`secretmanager.go`), CloudEvents v1.0 / Eventarc (`cloudevents.go`), Cloud Tasks REST v2 dispatcher (`cloudtasks.go`), Federated BigQuery bridge (`bigquery_fed.go`), and Cloud DLP `content:deidentify` (`dlp.go`).
+- `internal/migrate/` — Cloud SQL `sqladmin/v1` backup-verified, lock-timeout-bounded online migration runner (`cloudsql-edge migrate`, `POST /v1/migrations/run`).
+- `internal/finops/` — Agentic FinOps cost & cache-savings attribution by tenant, principal, or `X-CloudSQL-Workflow-Id` (JSON/CSV).
+- `internal/seed/` — FK-topologically-ordered synthetic seed generator (`cloudsql-edge seed`) & sandbox-only (`sbx_*`) PII anonymizer.
+- `internal/guardrails/indexadvisor.go` — Synthesizes `CREATE INDEX CONCURRENTLY` DDL from FKs, slow queries, and plan regressions.
 - `internal/graphql/` — Zero-dep auto-generated GraphQL parser, depth/complexity validator, Relay cursor pagination, FK-batched DataLoader joins, introspection, and mutations (`POST /v1/graphql`).
 - `internal/evals/` — Declarative YAML NL2SQL execution-accuracy & RLS/PII/guardrail red-team eval runner (`cloudsql-edge eval`).
 - `internal/pgwire/` — Governed PostgreSQL v3.0 wire-protocol frontend listener (`--pg-wire-listen :5432`) routing legacy `psql`/BI clients through Auth, RLS, ABAC, Quotas, conditional DDM, and Audit logging.

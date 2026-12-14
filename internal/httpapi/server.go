@@ -15,16 +15,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aBITnav/cloudsql-edge/internal/a2a"
 	"github.com/aBITnav/cloudsql-edge/internal/approvals"
 	"github.com/aBITnav/cloudsql-edge/internal/audit"
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/cache"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/finops"
+	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/graphql"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
+	"github.com/aBITnav/cloudsql-edge/internal/memory"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
+	"github.com/aBITnav/cloudsql-edge/internal/migrate"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/realtime"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
@@ -54,6 +59,7 @@ type Server struct {
 	bulkhead     *BulkheadLimiter
 	approvals    *approvals.Store
 	swrCache     *cache.SWRCache
+	semCache     *cache.SemanticCache
 	auditLog     *audit.Logger
 	embedder     vector.Embedder
 	metricsCat   *metricslayer.Catalog
@@ -61,6 +67,12 @@ type Server struct {
 	realtime     *realtime.Broker
 	cdcBridge    *realtime.CDCBridge
 	gqlEngine    *graphql.Engine
+	a2aSrv       *a2a.Server
+	memStore     *memory.Store
+	tasksDisp    *gcp.CloudTasksDispatcher
+	migrator     *migrate.Runner
+	bqFed        *gcp.BigQueryFederatedClient
+	finops       *finops.Tracker
 	restEntities map[string]config.RESTEntityConfig
 	vecCols      map[string]config.VectorCollectionConfig
 	metrics      *observability.Registry
@@ -96,6 +108,9 @@ func NewServerWithRouter(
 	wsTun := ws.NewTunnel(cfg.WebSocket, engine, logger)
 	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
 	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
+	if dlp := gcp.NewCloudDLPDeidentifier(cfg.Guardrails.PII.DLP, nil); dlp != nil {
+		redactor.SetDeidentifier(dlp)
+	}
 	quota := guardrails.NewQuotaTracker(cfg.Guardrails.Quota)
 	planMonitor := guardrails.NewPlanMonitor(cfg.Guardrails.PlanMonitor)
 	bulkhead := NewBulkheadLimiter(cfg.Guardrails.Bulkhead)
@@ -105,6 +120,7 @@ func NewServerWithRouter(
 	}
 	approvalStore := approvals.NewStore(cfg.Approvals, engine, approvalSecret)
 	swrCache := cache.NewSWRCache(cfg.Cache)
+	semCache := cache.NewSemanticCache(cfg.Cache.Semantic)
 	auditLogger := audit.NewLogger(cfg.Audit.MaxEvents, cfg.Audit.SinkPath)
 	if cfg.Audit.WebhookURL != "" {
 		auditLogger.SetWebhookURL(cfg.Audit.WebhookURL)
@@ -119,8 +135,15 @@ func NewServerWithRouter(
 	rtBroker := realtime.NewBroker(cfg.Realtime)
 	cdcBridge := realtime.NewCDCBridge(cfg.Realtime, rtBroker, nil)
 	gqlEngine := graphql.NewEngine(cfg.GraphQL, cfg.REST, redactor)
+	a2aSrv := a2a.NewServer(cfg, engine, schemaIdx, metricsCat, embedder, redactor)
+	memStore := memory.NewStore(cfg.Memory, embedder)
+	tasksDisp := gcp.NewCloudTasksDispatcher(cfg.CloudTasks, "", nil)
+	migrator := migrate.NewRunner(cfg.Migrations, nil)
+	bqFed := gcp.NewBigQueryFederatedClient(cfg.BigQuery, "", nil)
+	finopsTracker := finops.NewTracker(cfg.FinOps)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)
 	mcpSrv.SetPlanMonitor(planMonitor)
+	mcpSrv.SetV3Services(memStore, bqFed, finopsTracker)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
@@ -147,6 +170,7 @@ func NewServerWithRouter(
 		bulkhead:     bulkhead,
 		approvals:    approvalStore,
 		swrCache:     swrCache,
+		semCache:     semCache,
 		auditLog:     auditLogger,
 		embedder:     embedder,
 		metricsCat:   metricsCat,
@@ -154,6 +178,12 @@ func NewServerWithRouter(
 		realtime:     rtBroker,
 		cdcBridge:    cdcBridge,
 		gqlEngine:    gqlEngine,
+		a2aSrv:       a2aSrv,
+		memStore:     memStore,
+		tasksDisp:    tasksDisp,
+		migrator:     migrator,
+		bqFed:        bqFed,
+		finops:       finopsTracker,
 		restEntities: restEntities,
 		vecCols:      vecCols,
 		metrics:      metrics,
@@ -197,6 +227,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
+	if s.cfg.A2A.Enabled {
+		s.mux.HandleFunc("GET /.well-known/agent.json", s.handleAgentCard)
+	}
 	if s.cfg.Server.EnableOpenAPI {
 		s.mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
 	}
@@ -257,10 +290,44 @@ func (s *Server) registerRoutes() {
 		s.mux.Handle("POST /v1/graphql", s.requireAuth(auth.ScopeQueryRead, s.handleGraphQL))
 	}
 
-	// Ephemeral Cloud SQL PITR Sandboxes
+	// Ephemeral Cloud SQL PITR Sandboxes + Sandbox Anonymizer
 	s.mux.Handle("GET /v1/sandboxes", s.requireAuth(auth.ScopeQueryRead, s.handleSandboxesList))
 	s.mux.Handle("POST /v1/sandboxes", s.requireAuth(auth.ScopeQueryWrite, s.handleSandboxCreate))
+	s.mux.Handle("POST /v1/sandboxes/{id}/anonymize", s.requireAuth(auth.ScopeQueryWrite, s.handleSandboxAnonymize))
 	s.mux.Handle("DELETE /v1/sandboxes/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleSandboxDelete))
+
+	// Google A2A Protocol Specialist Agent
+	if s.cfg.A2A.Enabled {
+		s.mux.Handle("POST /a2a", s.requireAuth(auth.ScopeMCP, s.a2aSrv.ServeHTTP))
+	}
+
+	// Managed Agent Memory Bank & ADK Sessions
+	if s.cfg.Memory.Enabled {
+		s.mux.Handle("POST /v1/memory", s.requireAuth(auth.ScopeQueryWrite, s.handleMemoryPut))
+		s.mux.Handle("POST /v1/memory/search", s.requireAuth(auth.ScopeQueryRead, s.handleMemorySearch))
+		s.mux.Handle("DELETE /v1/memory/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleMemoryForget))
+		s.mux.Handle("POST /v1/sessions", s.requireAuth(auth.ScopeQueryWrite, s.handleSessionCreate))
+		s.mux.Handle("GET /v1/sessions/{id}", s.requireAuth(auth.ScopeQueryRead, s.handleSessionGet))
+		s.mux.Handle("POST /v1/sessions/{id}/events", s.requireAuth(auth.ScopeQueryWrite, s.handleSessionAppendEvent))
+		s.mux.Handle("DELETE /v1/sessions/{id}", s.requireAuth(auth.ScopeQueryWrite, s.handleSessionDelete))
+	}
+
+	// CloudEvents v1.0 / Eventarc & Cloud Tasks Async Dispatcher
+	s.mux.Handle("POST /v1/cloudevents", s.requireAuth(auth.ScopeQueryWrite, s.handleCloudEvents))
+	if s.cfg.CloudTasks.Enabled {
+		s.mux.Handle("POST /v1/jobs/dispatch", s.requireAuth(auth.ScopeQueryWrite, s.handleDispatchJob))
+	}
+
+	// Backup-Verified Online Migrations, Federated BigQuery, FinOps, Index Advisor & Admin Hot-Reload
+	if s.cfg.Migrations.Enabled {
+		s.mux.Handle("POST /v1/migrations/run", s.requireAuth(auth.ScopeAdmin, s.handleMigrationsRun))
+	}
+	if s.cfg.BigQuery.Enabled {
+		s.mux.Handle("POST /v1/federated/query", s.requireAuth(auth.ScopeQueryRead, s.handleFederatedQuery))
+	}
+	s.mux.Handle("GET /v1/finops/attribution", s.requireAuth(auth.ScopeQueryRead, s.handleFinOpsReport))
+	s.mux.Handle("GET /v1/advisors/indexes", s.requireAuth(auth.ScopeQueryRead, s.handleIndexRecommendations))
+	s.mux.Handle("POST /v1/admin/reload", s.requireAuth(auth.ScopeAdmin, s.handleAdminReload))
 
 	// Verified Semantic Layer (Business KPIs)
 	if s.cfg.MetricsLayer.Enabled {
@@ -574,19 +641,31 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// RYOW & Replica-Lag-Aware Routing
+	// RYOW, Multi-Read-Replica Pool & Replica-Lag-Aware Routing
 	bookmark := req.Bookmark
 	if bookmark == "" {
 		bookmark = r.Header.Get("X-CloudSQL-Bookmark")
 	}
 	target := db.TargetPrimary
 	routeReason := "primary_default"
-	if engine.HasReadReplica() && (mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica())) {
-		if ok, reason := s.router.ShouldRouteReplica(qCtx, dbName, engine, principal.Subject, bookmark); ok {
+	execEngine := engine
+	var selectedReplicaNode *db.ReplicaNode
+	wantsReplica := mode == "read" || (mode == "auto" && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica())
+	if wantsReplica {
+		if node, poolReason := s.router.SelectReplicaPool(qCtx, dbName, principal.Subject, bookmark); node != nil {
+			selectedReplicaNode = node
+			execEngine = node.Engine
 			target = db.TargetReplica
-			routeReason = reason
-		} else {
-			routeReason = reason
+			routeReason = poolReason
+		} else if poolReason != "no_replica_pool" {
+			routeReason = poolReason
+		} else if engine.HasReadReplica() {
+			if ok, reason := s.router.ShouldRouteReplica(qCtx, dbName, engine, principal.Subject, bookmark); ok {
+				target = db.TargetReplica
+				routeReason = reason
+			} else {
+				routeReason = reason
+			}
 		}
 	}
 	w.Header().Set("X-CloudSQL-Route-Reason", routeReason)
@@ -602,9 +681,10 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	// F8: Regional SWR Read-Through Cache with Singleflight Coalescing (strictly tenant-scoped!)
 	var res *db.QueryResult
 	var cacheStatusStr string
+	execStart := time.Now()
 	if req.Cache != nil && analysis.CanRouteToReplica() && s.cfg.Cache.Enabled && target == db.TargetReplica {
 		tenantScope := dbName + "|" + tenantCacheScope(principal, sessionVars)
-		cacheKey := cache.BuildKey(tenantScope, string(engine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
+		cacheKey := cache.BuildKey(tenantScope, string(execEngine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
 		entryOpts := cache.EntryOptions{
 			TTL:  time.Duration(req.Cache.TTLMS) * time.Millisecond,
 			SWR:  time.Duration(req.Cache.SWRMS) * time.Millisecond,
@@ -612,13 +692,16 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		var cacheStatus cache.Status
 		res, cacheStatus, err = s.swrCache.GetOrLoad(qCtx, cacheKey, entryOpts, func(loadCtx context.Context) (*db.QueryResult, error) {
-			return engine.Query(loadCtx, req.SQL, req.Params, queryOpts)
+			return execEngine.Query(loadCtx, req.SQL, req.Params, queryOpts)
 		})
 		cacheStatusStr = string(cacheStatus)
 		s.metrics.ObserveCache(cacheStatusStr)
 		w.Header().Set("X-CloudSQL-Cache", cacheStatusStr)
 	} else {
-		res, err = engine.Query(qCtx, req.SQL, req.Params, queryOpts)
+		res, err = execEngine.Query(qCtx, req.SQL, req.Params, queryOpts)
+	}
+	if selectedReplicaNode != nil {
+		selectedReplicaNode.RecordResult(time.Since(execStart), err)
 	}
 
 	if err != nil {
@@ -646,6 +729,14 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		s.metrics.ObservePIIRedacted(redacted)
 	}
 	s.metrics.ObserveQuery(res.Target, true, res.RowCount)
+	s.finops.Record(finops.UsageEvent{
+		Tenant:      tenantKey,
+		Principal:   principal.Subject,
+		WorkflowID:  r.Header.Get("X-CloudSQL-Workflow-Id"),
+		DurationMS:  res.DurationMS,
+		RowsScanned: int64(res.RowCount),
+		CacheHit:    cacheStatusStr == "HIT" || cacheStatusStr == "STALE",
+	})
 	s.recordAudit(r, principal, "http", "query", req.SQL, string(res.Target), "ok", "", res.DurationMS, res.RowCount, res.RowsAffected, redacted, false, cacheStatusStr)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -809,8 +900,20 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		"mcp_protocol":       mcp.ProtocolVersion,
 		"ws_tunnel_enabled":  s.cfg.WebSocket.Enabled,
 		"tx_enabled":         s.cfg.Tx.Enabled,
-		"otel_tracing":       s.cfg.Tracing.Enabled,
-		"otlp_export":        s.cfg.Tracing.OTLPEndpoint != "",
+		"otel_tracing":          s.cfg.Tracing.Enabled,
+		"otlp_export":           s.cfg.Tracing.OTLPEndpoint != "",
+		"a2a_enabled":           s.cfg.A2A.Enabled,
+		"memory_bank":           s.cfg.Memory.Enabled,
+		"semantic_cache":        s.cfg.Cache.Semantic.Enabled,
+		"iap_auth":              s.cfg.Auth.IAP.Enabled,
+		"secret_rotation":       s.cfg.Auth.SecretRotation.Enabled,
+		"replica_pool_nodes":    len(s.router.ReplicaPoolStatus("default")),
+		"cloud_tasks":           s.cfg.CloudTasks.Enabled,
+		"migrations_guard":      s.cfg.Migrations.Enabled,
+		"bigquery_federated":    s.cfg.BigQuery.Enabled,
+		"finops_attribution":    s.cfg.FinOps.Enabled,
+		"cloud_dlp":             s.cfg.Guardrails.PII.DLP.Enabled,
+		"index_advisor":         true,
 	})
 }
 
@@ -1215,6 +1318,7 @@ func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
 
 	// Server-side text-to-hybrid-RAG embedding when query_text is supplied instead of raw embedding.
 	emb := req.Embedding
+	embeddedCalls := int64(0)
 	if len(emb) == 0 && strings.TrimSpace(req.QueryText) != "" {
 		if s.embedder == nil {
 			s.writeError(w, r, http.StatusBadRequest, "EMBEDDER_NOT_CONFIGURED", "query_text requires vector.embedder.provider (gemini or mock)", "Configure vector.embedder or pass a precomputed 'embedding' array.", false, "")
@@ -1226,11 +1330,33 @@ func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, http.StatusBadGateway, "EMBEDDING_FAILED", embErr.Error(), "Check vector.embedder credentials and network connectivity.", true, "")
 			return
 		}
+		embeddedCalls = 1
 		if req.HybridQuery == "" {
 			req.HybridQuery = req.QueryText
 		}
 	}
 
+	// Tenant-isolated Vector Semantic Cache check (returns <2ms on conceptually identical repeat agent queries!)
+	tenantScope := tenantCacheScope(principal, sessionVars)
+	tenant, _ := principal.ClaimValue("tenant_id")
+	if s.cfg.Cache.Semantic.Enabled && len(req.Filter) == 0 {
+		if cached, sim, hit := s.semCache.Lookup(tenantScope, req.Collection, emb); hit {
+			w.Header().Set("X-CloudSQL-Cache", "SEMANTIC_HIT")
+			w.Header().Set("X-CloudSQL-Semantic-Score", fmt.Sprintf("%.4f", sim))
+			s.metrics.ObserveCache("SEMANTIC_HIT")
+			s.finops.Record(finops.UsageEvent{
+				Tenant:           tenant,
+				Principal:        principal.Subject,
+				WorkflowID:       r.Header.Get("X-CloudSQL-Workflow-Id"),
+				EmbeddingCalls:   embeddedCalls,
+				SemanticCacheHit: true,
+			})
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+	}
+
+	startVec := time.Now()
 	matches, err := s.engine.VectorSearch(ctx, colCfg, db.VectorSearchRequest{
 		Collection:  req.Collection,
 		Embedding:   emb,
@@ -1243,10 +1369,23 @@ func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"collection": req.Collection,
 		"matches":    matches,
+	}
+	if s.cfg.Cache.Semantic.Enabled && len(req.Filter) == 0 {
+		s.semCache.Put(tenantScope, req.Collection, emb, payload, []string{req.Collection})
+		w.Header().Set("X-CloudSQL-Cache", "MISS")
+	}
+	s.finops.Record(finops.UsageEvent{
+		Tenant:         tenant,
+		Principal:      principal.Subject,
+		WorkflowID:     r.Header.Get("X-CloudSQL-Workflow-Id"),
+		DurationMS:     float64(time.Since(startVec).Microseconds()) / 1000.0,
+		RowsScanned:    int64(len(matches)),
+		EmbeddingCalls: embeddedCalls,
 	})
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleAdvisors(w http.ResponseWriter, r *http.Request) {
@@ -1398,7 +1537,7 @@ func (s *Server) middlewareChain(next http.Handler) http.Handler {
 		if origin := r.Header.Get("Origin"); origin != "" && s.isOriginAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CloudSQL-Edge-Token, X-CloudSQL-Database, X-CloudSQL-Bookmark, X-Request-Id, traceparent")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CloudSQL-Edge-Token, X-CloudSQL-Database, X-CloudSQL-Bookmark, X-CloudSQL-Workflow-Id, X-Goog-IAP-JWT-Assertion, X-Request-Id, traceparent")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Max-Age", "3600")
 		}
