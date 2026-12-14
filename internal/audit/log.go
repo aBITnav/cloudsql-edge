@@ -1,9 +1,11 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"os"
 	"regexp"
 	"sort"
@@ -76,9 +78,11 @@ type Logger struct {
 	fingerprints map[string]*FingerprintStats
 	tenants      map[string]*TenantStats
 	sinkPath     string
+	webhookURL   string
+	httpClient   *http.Client
 }
 
-// NewLogger creates an audit Logger with ring-buffer capacity and optional JSONL sink path.
+// NewLogger creates an audit Logger with ring-buffer capacity, optional JSONL sink, and optional SIEM webhook.
 func NewLogger(capacity int, sinkPath string) *Logger {
 	if capacity <= 0 {
 		capacity = 2000
@@ -89,7 +93,15 @@ func NewLogger(capacity int, sinkPath string) *Logger {
 		fingerprints: make(map[string]*FingerprintStats),
 		tenants:      make(map[string]*TenantStats),
 		sinkPath:     strings.TrimSpace(sinkPath),
+		httpClient:   &http.Client{Timeout: 5 * time.Second},
 	}
+}
+
+// SetWebhookURL configures an asynchronous SIEM / BigQuery HTTP collector webhook.
+func (l *Logger) SetWebhookURL(url string) {
+	l.mu.Lock()
+	l.webhookURL = strings.TrimSpace(url)
+	l.mu.Unlock()
 }
 
 // Record stores an audit event, updates fingerprint & tenant telemetry, and optionally appends to JSONL sink.
@@ -154,6 +166,7 @@ func (l *Logger) Record(ev Event) {
 		ts.Blocked++
 	}
 	sink := l.sinkPath
+	webhook := l.webhookURL
 	l.mu.Unlock()
 
 	if sink != "" {
@@ -163,6 +176,19 @@ func (l *Logger) Record(ev Event) {
 				_ = f.Close()
 			}
 		}
+	}
+	if webhook != "" {
+		go func(e Event) {
+			if b, err := json.Marshal(e); err == nil {
+				req, err := http.NewRequest(http.MethodPost, webhook, bytes.NewReader(b))
+				if err == nil {
+					req.Header.Set("Content-Type", "application/json")
+					if resp, err := l.httpClient.Do(req); err == nil {
+						_ = resp.Body.Close()
+					}
+				}
+			}
+		}(ev)
 	}
 }
 

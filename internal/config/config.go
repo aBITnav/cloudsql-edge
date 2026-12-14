@@ -15,9 +15,10 @@ import (
 type EngineKind string
 
 const (
-	EnginePostgres EngineKind = "postgres"
-	EngineMySQL    EngineKind = "mysql"
-	EngineMock     EngineKind = "mock" // Built-in offline/sandbox engine for local dev & agent testing.
+	EnginePostgres  EngineKind = "postgres"
+	EngineMySQL     EngineKind = "mysql"
+	EngineSQLServer EngineKind = "sqlserver"
+	EngineMock      EngineKind = "mock" // Built-in offline/sandbox engine for local dev & agent testing.
 )
 
 // IPType configures how cloud-sql-go-connector dials Cloud SQL.
@@ -40,26 +41,93 @@ const (
 
 // Config is the root configuration for the cloudsql-edge gateway.
 type Config struct {
-	Environment string          `yaml:"environment"` // "production", "staging", "development"
-	Server      ServerConfig    `yaml:"server"`
-	Database    DatabaseConfig  `yaml:"database"`
-	Auth        AuthConfig      `yaml:"auth"`
-	Guardrails  GuardrailCfg    `yaml:"guardrails"`
-	Tx          TxConfig        `yaml:"transactions"`
-	WebSocket   WSConfig        `yaml:"websocket"`
-	Approvals   ApprovalsConfig `yaml:"approvals"`
-	Cache       CacheConfig     `yaml:"cache"`
-	Vector      VectorConfig    `yaml:"vector"`
-	Audit       AuditConfig     `yaml:"audit"`
-	MCP         MCPConfig       `yaml:"mcp"`
-	Logging     LoggingConfig   `yaml:"logging"`
+	Environment  string                    `yaml:"environment"` // "production", "staging", "development"
+	Server       ServerConfig              `yaml:"server"`
+	Database     DatabaseConfig            `yaml:"database"`
+	Databases    map[string]DatabaseConfig `yaml:"databases"` // Multi-instance / multi-DB named routing map
+	Auth         AuthConfig                `yaml:"auth"`
+	Guardrails   GuardrailCfg              `yaml:"guardrails"`
+	Tx           TxConfig                  `yaml:"transactions"`
+	WebSocket    WSConfig                  `yaml:"websocket"`
+	Approvals    ApprovalsConfig           `yaml:"approvals"`
+	Cache        CacheConfig               `yaml:"cache"`
+	Vector       VectorConfig              `yaml:"vector"`
+	MetricsLayer MetricsLayerConfig        `yaml:"metrics_layer"` // Verified Semantic Layer
+	Sandbox      SandboxConfig             `yaml:"sandbox"`       // Ephemeral PITR Cloud SQL clones
+	Realtime     RealtimeConfig            `yaml:"realtime"`      // Postgres LISTEN/NOTIFY SSE
+	REST         RESTConfig                `yaml:"rest"`          // Declarative Auto-REST CRUD
+	Tracing      TracingConfig             `yaml:"tracing"`       // OpenTelemetry tracing
+	Audit        AuditConfig               `yaml:"audit"`
+	MCP          MCPConfig                 `yaml:"mcp"`
+	Logging      LoggingConfig             `yaml:"logging"`
 }
 
-// AuditConfig configures the immutable query audit ring buffer and optional JSONL SIEM sink.
+// AuditConfig configures the immutable query audit ring buffer and optional JSONL / SIEM webhook sink.
 type AuditConfig struct {
-	Enabled   bool   `yaml:"enabled"`
-	MaxEvents int    `yaml:"max_events"`
-	SinkPath  string `yaml:"sink_path"` // optional JSONL file path for SIEM / Cloud Logging
+	Enabled    bool   `yaml:"enabled"`
+	MaxEvents  int    `yaml:"max_events"`
+	SinkPath   string `yaml:"sink_path"`   // optional JSONL file path for Cloud Logging / SIEM
+	WebhookURL string `yaml:"webhook_url"` // optional HTTP SIEM / BigQuery collector endpoint
+}
+
+// MetricsLayerConfig defines verified business KPIs so agents query consistent SQL definitions.
+type MetricsLayerConfig struct {
+	Enabled bool             `yaml:"enabled"`
+	Metrics []SemanticMetric `yaml:"metrics"`
+}
+
+// SemanticMetric is a vetted KPI definition exposed via /v1/metrics-catalog and MCP.
+type SemanticMetric struct {
+	Name        string             `yaml:"name"`
+	Description string             `yaml:"description"`
+	SQL         string             `yaml:"sql"`
+	Dimensions  []string           `yaml:"dimensions"`
+	TimeGrain   string             `yaml:"default_time_grain"` // "day", "week", "month"
+	MaxRows     int                `yaml:"max_rows"`
+	Params      []MCPToolParamSpec `yaml:"params"`
+}
+
+// SandboxConfig configures ephemeral PITR Cloud SQL clone sandboxes for agent migration/backfill testing.
+type SandboxConfig struct {
+	Enabled        bool          `yaml:"enabled"`
+	Project        string        `yaml:"project"`
+	SourceInstance string        `yaml:"source_instance"`
+	DefaultTTL     time.Duration `yaml:"default_ttl"`
+	MaxTTL         time.Duration `yaml:"max_ttl"`
+	MaxActive      int           `yaml:"max_active"`
+	MockMode       bool          `yaml:"mock_mode"`
+}
+
+// RealtimeConfig configures SSE push streams over Postgres LISTEN/NOTIFY.
+type RealtimeConfig struct {
+	Enabled           bool          `yaml:"enabled"`
+	AllowedChannels   []string      `yaml:"allowed_channels"`
+	MaxSubscribers    int           `yaml:"max_subscribers"`
+	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`
+}
+
+// RESTEntityConfig exposes a single table via declarative Auto-REST CRUD with RLS enforcement.
+type RESTEntityConfig struct {
+	Name           string   `yaml:"name"`
+	Table          string   `yaml:"table"`
+	PrimaryKey     string   `yaml:"primary_key"`
+	Columns        []string `yaml:"columns"`
+	WritableFields []string `yaml:"writable_fields"`
+	AllowMethods   []string `yaml:"allow_methods"`
+	DefaultLimit   int      `yaml:"default_limit"`
+	MaxLimit       int      `yaml:"max_limit"`
+}
+
+// RESTConfig configures the opt-in PostgREST/DAB-style Auto-REST CRUD layer.
+type RESTConfig struct {
+	Enabled  bool               `yaml:"enabled"`
+	Entities []RESTEntityConfig `yaml:"entities"`
+}
+
+// TracingConfig configures OpenTelemetry distributed tracing.
+type TracingConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	ServiceName string `yaml:"service_name"`
 }
 
 // ServerConfig controls HTTP listener, timeouts, CORS, studio, and body limits.
@@ -100,7 +168,9 @@ type DatabaseConfig struct {
 	DirectDSN           string        `yaml:"direct_dsn"`   // optional direct TCP DSN for local dev/CI
 	ReadReplicaDSN      string        `yaml:"read_replica_dsn"`
 	AutoReadSplit       bool          `yaml:"auto_read_split"`
-	QueryExecMode       QueryExecMode `yaml:"query_exec_mode"` // cache_statement | exec | simple_protocol
+	MaxReplicaLagMS     int64         `yaml:"max_replica_lag_ms"` // Fall back to primary if replica lag exceeds threshold
+	RYOWWindow          time.Duration `yaml:"ryow_window"`        // Read-Your-Own-Writes primary stickiness window
+	QueryExecMode       QueryExecMode `yaml:"query_exec_mode"`    // cache_statement | exec | simple_protocol
 	RLS                 RLSConfig     `yaml:"rls"`
 	MaxOpenConns        int32         `yaml:"max_open_conns"`
 	MinIdleConns        int32         `yaml:"min_idle_conns"`
@@ -145,8 +215,24 @@ type StaticAPIKeyCfg struct {
 	ReadOnly    bool              `yaml:"read_only"`
 	MaxRows     int               `yaml:"max_rows"`
 	TimeoutMS   int               `yaml:"timeout_ms"`
-	RateLimitPS float64           `yaml:"rate_limit_rps"`
-	Attributes  map[string]string `yaml:"attributes"` // optional fixed tenant/role attributes for RLS
+	RateLimitPS      float64           `yaml:"rate_limit_rps"`
+	Attributes       map[string]string `yaml:"attributes"`        // optional fixed tenant/role attributes for RLS
+	AllowedDatabases []string          `yaml:"allowed_databases"` // optional multi-DB allowlist
+}
+
+// QuotaConfig enforces cumulative agent/tenant database work budgets beyond RPS.
+type QuotaConfig struct {
+	Enabled              bool    `yaml:"enabled"`
+	MaxExplainCostPerMin float64 `yaml:"max_explain_cost_per_min"`
+	MaxRowsPerHour       int64   `yaml:"max_rows_per_hour"`
+}
+
+// ABACRule defines a declarative policy-as-code access control or change-window rule.
+type ABACRule struct {
+	Name       string `yaml:"name"`
+	Effect     string `yaml:"effect"` // "deny" | "require_approval"
+	Expression string `yaml:"when"`   // e.g. `kind == "write" && attr.env == "prod" && (hour_utc < 9 || hour_utc > 17)`
+	Message    string `yaml:"message"`
 }
 
 // CostGateConfig enforces pre-flight EXPLAIN cost and row-scan circuit breaking.
@@ -191,6 +277,8 @@ type GuardrailCfg struct {
 	BlockUnfilteredWrites bool           `yaml:"block_unfiltered_writes"` // Reject UPDATE/DELETE missing WHERE clause
 	CostGate              CostGateConfig `yaml:"cost_gate"`
 	PII                 PIIConfig      `yaml:"pii"`
+	Quota               QuotaConfig    `yaml:"quota"`      // Cumulative DB cost & row-scan budgets
+	ABACRules           []ABACRule     `yaml:"abac_rules"` // Policy-as-code & change windows
 }
 
 // TxConfig configures interactive HTTP transactions.
@@ -220,12 +308,16 @@ type ApprovalsConfig struct {
 	WebhookURL         string        `yaml:"webhook_url"`
 }
 
-// CacheConfig configures the regional SWR read-through query cache with singleflight coalescing.
+// CacheConfig configures the regional SWR read-through query cache with optional Redis/Memorystore backing.
 type CacheConfig struct {
-	Enabled    bool          `yaml:"enabled"`
-	MaxEntries int           `yaml:"max_entries"`
-	DefaultTTL time.Duration `yaml:"default_ttl"`
-	DefaultSWR time.Duration `yaml:"default_swr"`
+	Enabled       bool          `yaml:"enabled"`
+	Backend       string        `yaml:"backend"` // "memory" (default) | "redis"
+	RedisAddr     string        `yaml:"redis_addr"`
+	RedisPassword string        `yaml:"redis_password"`
+	RedisDB       int           `yaml:"redis_db"`
+	MaxEntries    int           `yaml:"max_entries"`
+	DefaultTTL    time.Duration `yaml:"default_ttl"`
+	DefaultSWR    time.Duration `yaml:"default_swr"`
 }
 
 // VectorCollectionConfig defines an RLS-aware pgvector + optional FTS hybrid collection.
@@ -240,11 +332,20 @@ type VectorCollectionConfig struct {
 	Dimensions      int      `yaml:"dimensions"`       // optional expected embedding dimension check
 }
 
+// EmbedderConfig configures server-side text embedding for 1-call text-to-hybrid-RAG.
+type EmbedderConfig struct {
+	Provider string `yaml:"provider"` // "" (disabled) | "gemini" | "mock"
+	APIKey   string `yaml:"api_key"`
+	Model    string `yaml:"model"` // default: "text-embedding-004"
+	Endpoint string `yaml:"endpoint"`
+}
+
 // VectorConfig configures multi-tenant pgvector hybrid search collections.
 type VectorConfig struct {
 	Enabled     bool                     `yaml:"enabled"`
 	DefaultTopK int                      `yaml:"default_top_k"`
 	MaxTopK     int                      `yaml:"max_top_k"`
+	Embedder    EmbedderConfig           `yaml:"embedder"`
 	Collections []VectorCollectionConfig `yaml:"collections"`
 }
 
@@ -269,6 +370,8 @@ type MCPToolSpec struct {
 	Name            string             `yaml:"name"`
 	Description     string             `yaml:"description"`
 	SQL             string             `yaml:"sql"`
+	PreImageSQL     string             `yaml:"pre_image_sql"` // optional SELECT to capture pre-change snapshot for 1-click revert
+	RevertSQL       string             `yaml:"revert_sql"`    // optional compensating SQL template for POST /v1/approvals/{id}/revert
 	ReadOnly        bool               `yaml:"read_only"`
 	RequireApproval bool               `yaml:"require_approval"` // 2-phase dry-run + human approval before commit
 	MaxRows         int                `yaml:"max_rows"`
@@ -313,6 +416,8 @@ func Default() Config {
 			IPType:          IPTypePrivate,
 			LazyRefresh:     true, // Optimal for Cloud Run CPU throttling
 			AutoReadSplit:   true,
+			MaxReplicaLagMS: 5000,
+			RYOWWindow:      5 * time.Second,
 			QueryExecMode:   ExecModeExec, // Pool-safe default (no PgBouncer prepared-statement collisions)
 			MaxOpenConns:    20,
 			MinIdleConns:    2,
@@ -377,6 +482,7 @@ func Default() Config {
 		},
 		Cache: CacheConfig{
 			Enabled:    true,
+			Backend:    "memory",
 			MaxEntries: 2048,
 			DefaultTTL: 10 * time.Second,
 			DefaultSWR: 60 * time.Second,
@@ -385,6 +491,27 @@ func Default() Config {
 			Enabled:     true,
 			DefaultTopK: 10,
 			MaxTopK:     100,
+		},
+		MetricsLayer: MetricsLayerConfig{
+			Enabled: true,
+		},
+		Sandbox: SandboxConfig{
+			Enabled:    false,
+			DefaultTTL: 30 * time.Minute,
+			MaxTTL:     4 * time.Hour,
+			MaxActive:  5,
+		},
+		Realtime: RealtimeConfig{
+			Enabled:           true,
+			MaxSubscribers:    256,
+			HeartbeatInterval: 20 * time.Second,
+		},
+		REST: RESTConfig{
+			Enabled: false,
+		},
+		Tracing: TracingConfig{
+			Enabled:     true,
+			ServiceName: "cloudsql-edge",
 		},
 		Audit: AuditConfig{
 			Enabled:   true,
@@ -579,9 +706,9 @@ func (c Config) Validate() error {
 	var errs []error
 
 	switch c.Database.Engine {
-	case EnginePostgres, EngineMySQL, EngineMock:
+	case EnginePostgres, EngineMySQL, EngineSQLServer, EngineMock:
 	default:
-		errs = append(errs, fmt.Errorf("database.engine must be postgres, mysql, or mock (got %q)", c.Database.Engine))
+		errs = append(errs, fmt.Errorf("database.engine must be postgres, mysql, sqlserver, or mock (got %q)", c.Database.Engine))
 	}
 
 	switch c.Database.QueryExecMode {

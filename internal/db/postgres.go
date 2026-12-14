@@ -710,6 +710,19 @@ func defaultCol(v, fallback string) string {
 	return v
 }
 
+// ReplicaLagMS measures live streaming replication lag in milliseconds on Postgres read replicas.
+func (e *postgresEngine) ReplicaLagMS(ctx context.Context) (int64, error) {
+	if e.replica == nil {
+		return 0, nil
+	}
+	var lagMS float64
+	err := e.replica.QueryRow(ctx, `SELECT COALESCE(EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) * 1000, 0)::float8`).Scan(&lagMS)
+	if err != nil {
+		return 0, err
+	}
+	return int64(lagMS), nil
+}
+
 func (e *postgresEngine) Ping(ctx context.Context) error {
 	return e.primary.Ping(ctx)
 }

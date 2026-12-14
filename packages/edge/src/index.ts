@@ -40,7 +40,9 @@ export interface CacheDirective {
 
 export interface VectorSearchOptions {
   collection: string;
-  embedding: number[];
+  embedding?: number[];
+  /** Raw search text embedded server-side when vector.embedder is configured on the gateway. */
+  queryText?: string;
   hybridQuery?: string;
   filter?: Record<string, unknown>;
   topK?: number;
@@ -123,6 +125,10 @@ export interface BatchResponse {
 export interface QueryOptions {
   rowFormat?: RowFormat;
   mode?: QueryMode;
+  /** Target named multi-DB profile configured in gateway `databases` map. */
+  database?: string;
+  /** RYOW consistency bookmark returned after a previous write. */
+  bookmark?: string;
   maxRows?: number;
   timeoutMs?: number;
   /** Execute inside BEGIN ... ROLLBACK to preview rows_affected without committing. */
@@ -284,6 +290,8 @@ export class CloudSQLEdgeClient {
         params: bindParams,
         row_format: opts.rowFormat ?? "object",
         mode: opts.mode ?? "auto",
+        ...(opts.database ? { database: opts.database } : {}),
+        ...(opts.bookmark ? { bookmark: opts.bookmark } : {}),
         ...(opts.maxRows !== undefined ? { max_rows: opts.maxRows } : {}),
         ...(opts.timeoutMs !== undefined ? { timeout_ms: opts.timeoutMs } : {}),
         ...(opts.dryRun ? { dry_run: true } : {}),
@@ -421,7 +429,8 @@ export class CloudSQLEdgeClient {
       "/v1/vector/search",
       {
         collection: opts.collection,
-        embedding: opts.embedding,
+        ...(opts.embedding ? { embedding: opts.embedding } : {}),
+        ...(opts.queryText ? { query_text: opts.queryText } : {}),
         ...(opts.hybridQuery ? { hybrid_query: opts.hybridQuery } : {}),
         ...(opts.filter ? { filter: opts.filter } : {}),
         ...(opts.topK !== undefined ? { top_k: opts.topK } : {}),
@@ -481,6 +490,45 @@ export class CloudSQLEdgeClient {
   /** Negotiate enabled gateway capabilities for SDKs and AI agents. */
   async capabilities(): Promise<Record<string, unknown>> {
     return this.request("GET", "/v1/capabilities", undefined, { retryable: true });
+  }
+
+  /** 1-click post-approval revert for an already-approved mutation. */
+  async revertProposal(approvalId: string, opts?: { revertSql?: string; revertParams?: unknown[] }): Promise<ApprovalProposal> {
+    return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/revert`, {
+      ...(opts?.revertSql ? { revert_sql: opts.revertSql } : {}),
+      ...(opts?.revertParams ? { revert_params: opts.revertParams } : {}),
+    });
+  }
+
+  /** List verified business KPIs from the Semantic Layer. */
+  async listMetrics(): Promise<{ metrics: Array<Record<string, unknown>>; count: number }> {
+    return this.request("GET", "/v1/metrics-catalog", undefined, { retryable: true });
+  }
+
+  /** Query a verified KPI metric with RLS & claim injection. */
+  async queryMetric<TRow = Record<string, unknown>>(metricName: string, params?: Record<string, unknown>, database?: string): Promise<{ metric: string; result: QueryResult<TRow> }> {
+    return this.request("POST", `/v1/metrics-catalog/${encodeURIComponent(metricName)}/query`, {
+      ...(params ? { params } : {}),
+      ...(database ? { database } : {}),
+    });
+  }
+
+  /** Provision an ephemeral Cloud SQL PITR clone sandbox. */
+  async createSandbox(opts?: { pointInTime?: string; ttlSeconds?: number }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/sandboxes", {
+      ...(opts?.pointInTime ? { point_in_time: opts.pointInTime } : {}),
+      ...(opts?.ttlSeconds !== undefined ? { ttl_seconds: opts.ttlSeconds } : {}),
+    });
+  }
+
+  /** Destroy an ephemeral Cloud SQL PITR sandbox immediately. */
+  async deleteSandbox(sandboxId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+  }
+
+  /** Publish a realtime SSE notification to subscribers on a channel. */
+  async publishEvent(channel: string, payload: unknown): Promise<{ event: Record<string, unknown>; delivered: number }> {
+    return this.request("POST", "/v1/events/publish", { channel, payload });
   }
 
   /** Reject a pending mutation proposal. */

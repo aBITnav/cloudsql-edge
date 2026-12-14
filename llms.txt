@@ -1,27 +1,27 @@
-# cloudsql-edge
+# cloudsql-edge (v1.0)
 
-> Enterprise Serverless HTTP Data API, Interactive Transactions, WebSocket Wire Tunnel, and Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL & MySQL).
+> Enterprise Serverless HTTP Data API, Auto-REST CRUD, Realtime SSE, Interactive Transactions, WebSocket Wire Tunnel, and Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).
 
-## Agentic Control Plane Highlights (v0.2–v0.5)
-- **Zero-Trust Multi-Tenant RLS (`SET LOCAL`)**: Verified JWT `attrs` (e.g. `tenant_id`) are injected per-transaction via `set_config($1, $2, true)` and server-side authenticated MCP parameters (`source: "claim.tenant_id"`).
-- **Dry-Run Sandbox & 2-Phase Human Approvals**: Preview writes inside `BEGIN ... ROLLBACK` (`dry_run: true` or `cloudsql_dry_run_mutation`), or gate declarative write tools behind `require_approval: true` -> `POST /v1/approvals/{id}/approve`.
+## Enterprise & Agentic Highlights (v0.1 – v1.0)
+- **Zero-Trust Multi-Tenant RLS (`SET LOCAL`) & Multi-DB Routing**: Verified JWT `attrs` injected per-transaction via `set_config($1, $2, true)`, server-injected MCP/Metric claims (`source: "claim.tenant_id"`), and `allowed_databases` multi-instance routing across Postgres, MySQL, and SQL Server.
+- **Policy-as-Code ABAC, Cost Gate & Cumulative Quotas**: Declarative change-window rules, pre-flight `EXPLAIN` cost breaker (`422 QUERY_COST_EXCEEDED`), static SQL linter, unfiltered-write blocker, and sliding-window DB cost/row quotas (`429 AGENT_QUOTA_EXCEEDED`).
+- **Dry-Run Sandbox, 2-Phase Approvals, 1-Click Revert & PITR Sandboxes**: Preview writes inside `BEGIN ... ROLLBACK`, persist approvals in `_cloudsql_edge_approvals` with HMAC-SHA256 `approval_token`, revert committed writes via `POST /v1/approvals/{id}/revert`, or spin up TTL-bounded ephemeral Cloud SQL PITR clones (`POST /v1/sandboxes`).
 - **PII Redaction & Prompt-Injection Fencing**: Column-level `deny`/`mask`/`hash` policies, SSN/card/JWT/cloud-key scrubbing, and `<untrusted_database_rows>` XML fencing on MCP outputs.
-- **Pre-Flight `EXPLAIN` Cost Gate**: Blocks runaway full-table scans (`422 QUERY_COST_EXCEEDED`) before executing queries, returning actionable index/filter hints.
-- **Token-Budgeted Schema Search & Compact Tables**: `cloudsql_search_schema` returns ranked compact DDL + 1-hop FK join neighbors; MCP query results default to compact Markdown tables (50%+ token savings) + typed `structuredContent`.
-- **RLS-Scoped `pgvector` Hybrid RAG**: `POST /v1/vector/search` and `cloudsql_semantic_search` combine cosine similarity (`<=>`) + `tsvector` RRF strictly inside the caller's tenant RLS context.
-- **Live DB Advisors**: `GET /v1/advisors`, `cloudsql_slow_queries`, and `cloudsql_health_advisors`.
-- **Regional SWR Cache + Singleflight**: Tenant-isolated `cache: { ttl_ms, swr_ms, tags }` with `X-CloudSQL-Cache: HIT|STALE|MISS` and `POST /v1/cache/invalidate`.
-- **One-Command Tooling**: `cloudsql-edge init --client antigravity|cursor|claude|gemini-cli`, `cloudsql-edge codegen`, `@cloudsql/edge`, `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`, and `sdk/python` (Google ADK / LangGraph).
+- **1-Call Text-to-Hybrid-RAG & Verified Semantic Metrics**: Pass raw `query_text` to `/v1/vector/search` (Gemini `text-embedding-004` + RLS `pgvector` + FTS RRF), and query governed business KPIs via `/v1/metrics-catalog/{name}/query`.
+- **RYOW Bookmarks, Replica-Lag Breaker & Memorystore Redis SWR Cache**: `X-CloudSQL-Bookmark` consistency, `max_replica_lag_ms` primary fallback, and tenant-scoped local or Redis/Valkey L2 SWR cache + Pub/Sub tag invalidation.
+- **Auto-REST CRUD, Realtime SSE & OpenTelemetry/SIEM**: Allowlisted `/v1/rest/{entity}`, tenant-scoped SSE (`/v1/events`), W3C `traceparent` spans, async SIEM audit webhooks, immutable `/v1/audit`, and `/v1/stats/queries`.
+- **SDKs & CI Gate**: `@cloudsql/edge`, `@cloudsql/pg-ws`, `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`, `sdk/python` (Google ADK / LangGraph), `cloudsql-edge init`, `cloudsql-edge codegen`, and `cloudsql-edge gate` (`action.yml`).
 
 ## Key Endpoints
-- `POST /v1/query` — `{ sql, params?, row_format?, mode?, dry_run?, cache?: { ttl_ms, swr_ms, tags }, invalidate_tags? }`
-- `POST /v1/batch` — `{ atomic?: true, statements: [{ sql, params? }] }`
-- `POST /v1/tx/begin`, `/v1/tx/{id}/query`, `/v1/tx/{id}/commit`, `/v1/tx/{id}/rollback`
-- `GET /v1/schema/search?q=...&neighbors=true`, `GET /v1/schema`, `GET /v1/schema/{table}`
-- `POST /v1/vector/search` — `{ collection, embedding, hybrid_query?, filter?, top_k? }`
-- `GET /v1/advisors` — Live slow queries & security/performance advisor findings
-- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/reject`
-- `POST /v1/cache/invalidate` — `{ tags: [...] }`
-- `GET /v1/ws` — Binary WebSocket wire tunnel (`Sec-WebSocket-Protocol: cloudsql-edge.v1, bearer.<token>`)
+- `POST /v1/query`, `POST /v1/query/stream` (NDJSON), `POST /v1/batch`, `POST /v1/tx/{begin,id/query,id/commit,id/rollback}`
+- `GET|POST /v1/rest/{entity}`, `GET|PATCH|DELETE /v1/rest/{entity}/{id}` — Auto-generated allowlisted REST CRUD
+- `GET /v1/events?channel=...`, `POST /v1/events/publish` — Tenant-scoped Realtime SSE push
+- `GET /v1/schema/search?q=...&neighbors=true`, `GET /v1/schema`, `GET /v1/schema/{table}`, `POST /v1/sql/lint`
+- `POST /v1/vector/search` — `{ collection, query_text? | embedding?, hybrid_query?, filter?, top_k? }`
+- `GET /v1/metrics-catalog`, `POST /v1/metrics-catalog/{name}/query` — Verified Semantic KPI Layer
+- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve|reject|revert` — 2-phase approvals & 1-click revert
+- `GET|POST /v1/sandboxes`, `DELETE /v1/sandboxes/{id}` — Ephemeral Cloud SQL PITR clone sandboxes
+- `GET /v1/advisors`, `GET /v1/audit`, `GET /v1/stats/queries`, `GET /v1/capabilities`, `POST /v1/cache/invalidate`
+- `GET /v1/ws` — Binary WebSocket wire tunnel (`@cloudsql/pg-ws`)
 - `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0
 - `GET /openapi.json`, `GET /llms.txt`, `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /studio` (dev only)

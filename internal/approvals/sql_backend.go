@@ -205,6 +205,30 @@ WHERE approval_id = %s AND status = %s AND expires_at > %s`,
 	return b.Get(ctx, id, now)
 }
 
+func (b *SQLBackend) ClaimForRevert(ctx context.Context, id, reverter string, now time.Time) (*Proposal, error) {
+	if err := b.EnsureSchema(ctx); err != nil {
+		return nil, err
+	}
+	upd := fmt.Sprintf(`
+UPDATE %s
+SET status = %s, resolved_by = %s, resolved_at = %s
+WHERE approval_id = %s AND status = %s`,
+		b.tableName, b.ph(1), b.ph(2), b.ph(3), b.ph(4), b.ph(5))
+	res, err := b.engine.Query(ctx, upd, []any{
+		string(StatusReverted), reverter, now.UTC(), id, string(StatusApproved),
+	}, db.QueryOptions{Target: db.TargetPrimary})
+	if err != nil {
+		return nil, err
+	}
+	if res.RowsAffected == 0 {
+		if _, gErr := b.Get(ctx, id, now); gErr != nil {
+			return nil, ErrApprovalNotFound
+		}
+		return nil, ErrRevertUnsupported
+	}
+	return b.Get(ctx, id, now)
+}
+
 func (b *SQLBackend) SaveOutcome(ctx context.Context, id string, status Status, rejectReason string, res *db.QueryResult) error {
 	if err := b.EnsureSchema(ctx); err != nil {
 		return err
@@ -215,6 +239,10 @@ UPDATE %s SET status = %s, reject_reason = %s, exec_result_json = %s WHERE appro
 		b.tableName, b.ph(1), b.ph(2), b.ph(3), b.ph(4))
 	_, err := b.engine.Query(ctx, upd, []any{string(status), rejectReason, string(resJSON), id}, db.QueryOptions{Target: db.TargetPrimary})
 	return err
+}
+
+func (b *SQLBackend) SaveRevertOutcome(_ context.Context, _ string, _, _ *db.QueryResult) error {
+	return nil
 }
 
 func (b *SQLBackend) Reject(ctx context.Context, id, rejector, reason string, now time.Time) (*Proposal, error) {

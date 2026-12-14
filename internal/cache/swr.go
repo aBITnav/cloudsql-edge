@@ -43,10 +43,11 @@ type inflightCall struct {
 	err  error
 }
 
-// SWRCache is a tenant-isolated in-memory Stale-While-Revalidate cache with
-// singleflight request coalescing and tag-based invalidation.
+// SWRCache is a tenant-isolated Stale-While-Revalidate cache with L1 memory LRU,
+// optional L2 Redis/Memorystore distributed backend, singleflight coalescing, and tag invalidation.
 type SWRCache struct {
-	cfg config.CacheConfig
+	cfg  config.CacheConfig
+	dist DistributedBackend
 
 	mu      sync.RWMutex
 	items   map[string]*cacheItem
@@ -56,7 +57,7 @@ type SWRCache struct {
 	inflight map[string]*inflightCall
 }
 
-// NewSWRCache constructs a new regional SWR cache.
+// NewSWRCache constructs a new regional SWR cache (automatically enabling Redis L2 when configured).
 func NewSWRCache(cfg config.CacheConfig) *SWRCache {
 	if cfg.MaxEntries <= 0 {
 		cfg.MaxEntries = 2048
@@ -67,12 +68,24 @@ func NewSWRCache(cfg config.CacheConfig) *SWRCache {
 	if cfg.DefaultSWR <= 0 {
 		cfg.DefaultSWR = 60 * time.Second
 	}
+	var dist DistributedBackend
+	if cfg.Backend == "redis" && cfg.RedisAddr != "" {
+		dist = NewRedisBackend(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	}
 	return &SWRCache{
 		cfg:      cfg,
+		dist:     dist,
 		items:    make(map[string]*cacheItem),
 		byTag:    make(map[string]map[string]struct{}),
 		inflight: make(map[string]*inflightCall),
 	}
+}
+
+// SetDistributedBackend attaches a custom L2 distributed cache backend (e.g. Memorystore Redis or test double).
+func (c *SWRCache) SetDistributedBackend(b DistributedBackend) {
+	c.mu.Lock()
+	c.dist = b
+	c.mu.Unlock()
 }
 
 // BuildKey computes a strictly tenant-scoped deterministic cache key.
@@ -105,7 +118,15 @@ func (c *SWRCache) GetOrLoad(
 	now := time.Now()
 	c.mu.RLock()
 	item, ok := c.items[key]
+	dist := c.dist
 	c.mu.RUnlock()
+
+	if !ok && dist != nil {
+		if env, err := dist.Get(ctx, key); err == nil && env != nil && env.Value != nil {
+			item = &cacheItem{key: key, value: env.Value, freshUntil: env.FreshUntil, staleUntil: env.StaleUntil, lastUsed: now}
+			ok = true
+		}
+	}
 
 	if ok {
 		if now.Before(item.freshUntil) {
@@ -198,6 +219,15 @@ func (c *SWRCache) put(key string, res *db.QueryResult, opts EntryOptions) {
 		}
 		c.byTag[tag][key] = struct{}{}
 	}
+	dist := c.dist
+	if dist != nil {
+		env := &distributedEnvelope{Value: stored, FreshUntil: now.Add(ttl), StaleUntil: now.Add(ttl + swr)}
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = dist.Set(bgCtx, key, env, ttl+swr, opts.Tags)
+		}()
+	}
 }
 
 // InvalidateTags evicts all cache entries associated with any of the given tags and returns count evicted.
@@ -220,6 +250,14 @@ func (c *SWRCache) InvalidateTags(tags []string) int {
 			}
 		}
 		delete(c.byTag, tag)
+	}
+	dist := c.dist
+	if dist != nil {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if n, err := dist.InvalidateTags(bgCtx, tags); err == nil && n > removed {
+			removed = n
+		}
+		cancel()
 	}
 	return removed
 }

@@ -33,6 +33,7 @@ type MockEngine struct {
 	docs         []mockDoc
 	nextUserID   int64
 	hasReplica   bool
+	replicaLagMS int64
 	dialRawHook  func(ctx context.Context) (net.Conn, error)
 	pingErr      error
 	queryCounter int64
@@ -77,6 +78,18 @@ func (m *MockEngine) QueryCount() int64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.queryCounter
+}
+
+func (m *MockEngine) SetReplicaLagMS(ms int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.replicaLagMS = ms
+}
+
+func (m *MockEngine) ReplicaLagMS(_ context.Context) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.replicaLagMS, nil
 }
 
 func (m *MockEngine) Dialect() config.EngineKind { return config.EngineMock }

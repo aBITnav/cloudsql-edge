@@ -1,11 +1,11 @@
 # cloudsql-edge
 
-**Enterprise Serverless HTTP Data API, Edge ORM Drivers, WebSocket Wire Tunnel & Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL & MySQL).**
+**Enterprise Serverless HTTP Data API, Edge ORM & WebSocket Drivers, Realtime SSE, Auto-REST CRUD, and Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Cloud SQL](https://img.shields.io/badge/Google%20Cloud-Cloud%20SQL-4285F4?logo=google-cloud&logoColor=white)](https://cloud.google.com/sql)
-[![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-10b981.svg)](#feature-matrix-v01--v06-implemented)
+[![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-10b981.svg)](#feature-matrix-v01--v10-enterprise-platform)
 
 > **Explainer Media:** Watch the 1080p narrated walkthrough at [`docs/media/cloudsql-edge-explainer.mp4`](docs/media/cloudsql-edge-explainer.mp4) or listen to the standalone audio overview at [`docs/media/cloudsql-edge-explainer.m4a`](docs/media/cloudsql-edge-explainer.m4a). Deep-dive engineering breakdown: [`docs/WHAT_IT_SOLVES.md`](docs/WHAT_IT_SOLVES.md).
 
@@ -17,39 +17,37 @@ Teams connecting **Edge/Serverless apps** (Cloudflare Workers, Vercel Edge, Deno
 
 | Real-World Problem (Stack Overflow & Production Post-Mortems) | Before `cloudsql-edge` | With `cloudsql-edge` |
 | :--- | :--- | :--- |
-| **Edge isolates cannot hold TCP pools or run `cloud-sql-proxy`** | Cloudflare Workers & Vercel Edge crash or cause `"too many connections"` storms when scaling to 100+ instances. | Stateless HTTPS JSON (`/v1/query`, `/v1/batch`, `/v1/query/stream`) + WSS wire tunnel (`/v1/ws`) backed by a bounded regional `cloud-sql-go-connector` pool (mTLS 1.3 + IAM + LazyRefresh). |
-| **Global edge functions suffer cross-region DB latency & stampedes** | Every hot read round-trips across continents to `us-central1`; traffic spikes hammer primary Cloud SQL. | Tenant-scoped **Regional SWR Cache** + **Singleflight coalescing** (`X-CloudSQL-Cache: HIT\|STALE\|MISS`), tag invalidation, and automatic read-replica splitting. |
-| **PgBouncer / pooler prepared-statement collisions** | Random `ERROR: prepared statement already exists` 500s under transaction pooling. | Pool-safe `query_exec_mode: exec` default (plus `simple_protocol` option). |
-| **Multi-tenant RLS pool leakage & shared MCP credentials** | `SET app.tenant_id` leaks across pooled requests; a prompt-injected agent (`OR 1=1`) dumps all tenants' rows. | Verified JWT `attrs` / OIDC claims injected per-transaction via `SELECT set_config($1, $2, true)` (`SET LOCAL`) + server-injected MCP params (`source: "claim.tenant_id"`) hidden from LLMs. |
-| **AI agent context-window bloat & SQL hallucinations** | Dumping 400 tables from `information_schema` burns 30k+ tokens and causes column hallucinations. | **`cloudsql_search_schema`** (BM25 + 1-hop FK graph compact DDL) + compact Markdown table responses (50%+ token savings) + typed `structuredContent`. |
-| **PII leaks & indirect prompt injection from DB rows** | `SELECT *` sends SSNs/emails/API keys to LLM providers; adversarial user text hijacks agent tool calls. | Middleware column policies (`deny`/`mask`/`hash`), pattern scrubbing (SSN, Luhn cards, JWT, cloud keys), and `<untrusted_database_rows>` XML boundary fencing. |
-| **Runaway full-table scans & unfiltered `DELETE`/`UPDATE`** | Unindexed `CROSS JOIN`s spike Cloud SQL CPU to 100%; agents accidentally wipe tables missing `WHERE`. | **Pre-flight `EXPLAIN` Cost Circuit Breaker** (`422 QUERY_COST_EXCEEDED`), **SQL Linter** (`/v1/sql/lint`), and `block_unfiltered_writes: true` (`403 UNFILTERED_WRITE_BLOCKED`). |
-| **No safe agentic writes on Cloud SQL (no instant DB branching)** | Teams either grant dangerous direct write access or keep agents strictly read-only. | **Transactional Dry-Run Sandbox** (`BEGIN ... ROLLBACK`) + **Multi-Replica 2-Phase Human Approval Gate** stored in `_cloudsql_edge_approvals` with tamper-evident **HMAC-SHA256 `approval_token`**. |
-| **Cross-tenant `pgvector` bleed & missing agent forensics** | Separate vector DBs drift out of sync with SQL ACLs; zero visibility into which agent ran what. | **RLS-scoped Hybrid `pgvector` + FTS RAG** (`/v1/vector/search`), **Live DB Advisors** (`/v1/advisors`), **Immutable Audit Log** (`/v1/audit`), and **SQL Fingerprint Telemetry** (`/v1/stats/queries`). |
+| **Edge isolates cannot hold TCP pools or run `cloud-sql-proxy`** | Cloudflare Workers & Vercel Edge crash or cause `"too many connections"` storms when scaling to 100+ instances. | Stateless HTTPS JSON (`/v1/query`, `/v1/batch`, `/v1/query/stream`), **Auto-REST CRUD** (`/v1/rest/{entity}`), and **Drop-In WebSocket Wire Driver** (`@cloudsql/pg-ws` over `/v1/ws`) backed by bounded `cloud-sql-go-connector` pools (Postgres, MySQL, **SQL Server**). |
+| **Cross-region latency, stampedes & stale reads after writes** | Hot reads round-trip across continents; read replicas serve stale data immediately after writes or during lag spikes. | Tenant-scoped **SWR Cache + Singleflight** (in-memory or **Memorystore Redis/Valkey L2**), **RYOW Consistency Bookmarks** (`X-CloudSQL-Bookmark`), and **Replica-Lag Circuit Breaker** (`max_replica_lag_ms`). |
+| **Multi-tenant RLS pool leakage & shared MCP credentials** | `SET app.tenant_id` leaks across pooled requests; a prompt-injected agent (`OR 1=1`) dumps all tenants' rows. | Verified JWT `attrs` / OIDC claims injected per-transaction via `SELECT set_config($1, $2, true)` (`SET LOCAL`) + server-injected MCP params (`source: "claim.tenant_id"`) + **Policy-as-Code ABAC & Change Windows**. |
+| **AI agent context-window bloat, KPI drift & SQL hallucinations** | Dumping 400 tables burns 30k+ tokens; two agents compute `"Net MRR"` with conflicting SQL. | **`cloudsql_search_schema`** (BM25 + 1-hop FK compact DDL), **Verified Semantic Metrics Layer** (`/v1/metrics-catalog`, `cloudsql_query_metric`), and compact Markdown tables (50%+ token savings). |
+| **PII leaks, indirect prompt injection & runaway agent loops** | `SELECT *` leaks SSNs/keys; runaway agent loops hammer DB CPU and burn scan budgets. | Middleware **PII Redaction** (`deny`/`mask`/`hash` + pattern scrubber), `<untrusted_database_rows>` XML fence, **Pre-Flight `EXPLAIN` Cost Gate**, and **Cumulative Agent Cost & Row-Scan Quotas** (`429 AGENT_QUOTA_EXCEEDED`). |
+| **Unsafe agent mutations & slow rollback on Cloud SQL** | No instant DB branching on Cloud SQL; approved agent writes are hard to undo cleanly. | **Transactional Dry-Run** (`BEGIN ... ROLLBACK`), **Multi-Replica 2-Phase Approvals** (`_cloudsql_edge_approvals` + HMAC token), **1-Click Post-Approval Revert** (`/v1/approvals/{id}/revert`), and **Ephemeral Cloud SQL PITR Sandboxes** (`/v1/sandboxes` via public `sqladmin/v1`). |
+| **2-hop RAG glue code, missing realtime push & CI SQL regressions** | Agents call separate embedding APIs; edge apps poll for DB changes; PRs merge unfiltered `DELETE`s. | **1-Call Server-Side Text-to-Hybrid-RAG** (`query_text` via Gemini `text-embedding-004`), **Tenant-Scoped Realtime SSE** (`/v1/events`), **OpenTelemetry + SIEM Audit Webhooks**, and **`cloudsql-edge gate` GitHub Action** (`action.yml`). |
 
 ---
 
-## Architecture: Defense-in-Depth Agentic Data Control Plane
+## Architecture: Defense-in-Depth Enterprise & Agentic Platform (v1.0)
 
 ```mermaid
 flowchart TD
-    Caller["Edge Workers (CF/Vercel/Bun) · Coding Agents (Antigravity/Cursor/Claude) · Runtime Agents (ADK/LangGraph/AI SDK)"]
-    Auth["Zero-Trust Auth (HS256 JWT + attrs / Google OIDC / API Keys)"]
-    Cache["Tenant-Scoped SWR Cache + Singleflight Coalescer"]
-    Gate["SQL Lexical Policy + Unfiltered-Write Guard + Pre-Flight EXPLAIN Cost Gate"]
-    RLS["Transaction Wrapper -> SET LOCAL app.current_tenant / app.current_user"]
-    DryRun["Dry-Run Rollback Diff & Multi-Replica Cloud SQL Approval Store (_cloudsql_edge_approvals + HMAC Token)"]
-    DB["Cloud SQL (Primary · Read Replica · pgvector · pg_stat_statements)"]
-    Egress["PII Redactor + Column Masker + XML Prompt-Injection Fence + Compact Table / NDJSON Stream"]
-    Audit["Immutable Audit Log + SQL Fingerprint Telemetry + Prometheus Metrics"]
+    Caller["Edge Workers · @cloudsql/pg-ws · Drizzle/Prisma · Auto-REST · SSE · MCP Agents (ADK/LangGraph/AI SDK)"]
+    Auth["Zero-Trust Auth (HS256 JWT + attrs + allowed_databases / Google OIDC / API Keys) + OTel traceparent"]
+    Cache["Tenant-Scoped SWR Cache (Memory or Memorystore Redis/Valkey L2) + Singleflight"]
+    Gate["SQL Lexical Policy + ABAC Change Windows + Cumulative Quotas + EXPLAIN Cost Gate"]
+    Router["Multi-DB Router (Postgres / MySQL / SQL Server) + RYOW Bookmarks + Replica-Lag Breaker"]
+    Safe["Dry-Run Rollback · Multi-Replica Approvals + 1-Click Revert · Ephemeral PITR Sandboxes · Semantic KPIs"]
+    DB["Google Cloud SQL Fleet (Primary · Read Replicas · pgvector · SQL Server · PITR Clones)"]
+    Egress["PII Redactor + XML Prompt-Injection Fence + Compact Tables / NDJSON Stream / Realtime SSE"]
+    Audit["Immutable Audit Log + SIEM Webhook + SQL Fingerprint Telemetry + OTel Spans + Prometheus"]
 
-    Caller -->|"HTTPS / NDJSON / MCP / WSS"| Auth
+    Caller -->|"HTTPS / NDJSON / SSE / REST / MCP / WSS"| Auth
     Auth --> Cache
     Cache -->|"Miss"| Gate
-    Gate -->|"Read / Approved Write"| RLS
-    Gate -->|"Dry-Run / Approval-Gated Write"| DryRun
-    DryRun -->|"BEGIN; exec RETURNING *; ROLLBACK;"| DB
-    RLS --> DB
+    Gate --> Router
+    Gate --> Safe
+    Router --> DB
+    Safe --> DB
     DB --> Egress
     Egress --> Caller
     Gate -.-> Audit
@@ -58,16 +56,31 @@ flowchart TD
 
 ---
 
-## Feature Matrix (v0.1 – v0.6 Implemented)
+## Feature Matrix (v0.1 – v1.0 Enterprise Platform)
 
-- **Core Serverless Data API:** `POST /v1/query` (object/array rows, auto read-replica split), `POST /v1/query/stream` (**NDJSON streaming**), `POST /v1/batch` (atomic single-TX default), pinned HTTP transactions (`POST /v1/tx/{begin,id/query,id/commit,id/rollback}`), and binary WebSocket wire tunnel (`GET /v1/ws`).
-- **Agentic Safety & Zero-Trust:** JWT→RLS `SET LOCAL` + server-injected authenticated MCP params, Pre-Flight `EXPLAIN` Cost Gate, Static SQL Linter (`POST /v1/sql/lint`, `cloudsql_lint_sql`), Unfiltered Write Blocker, Middleware PII Redaction + `<untrusted_database_rows>` XML fencing, Transactional Dry-Run Sandbox, and **Multi-Replica Cloud SQL 2-Phase Approvals** (`_cloudsql_edge_approvals` + HMAC-SHA256 `approval_token`).
-- **Agent Intelligence & Observability:** Token-budgeted semantic schema search with 1-hop FK graph (`GET /v1/schema/search`, `cloudsql_search_schema`), compact tabular MCP output, RLS-scoped `pgvector` + FTS hybrid RAG (`POST /v1/vector/search`, `cloudsql_semantic_search`), Live Slow Queries & Health Advisors (`GET /v1/advisors`), Immutable Audit Log (`GET /v1/audit`, `cloudsql_audit_log`), SQL Fingerprint & Per-Tenant Telemetry (`GET /v1/stats/queries`), Feature Negotiation (`GET /v1/capabilities`), OpenAPI 3.1 (`/openapi.json`), live `/llms.txt`, and Prometheus `/metrics`.
-- **Developer & Agent Tooling:**
-  - `cloudsql-edge init --client antigravity|cursor|claude|gemini-cli` — writes MCP config + scoped token + `SKILL.md` in one command.
-  - `cloudsql-edge codegen --config ... --out ...` — generates typed TypeScript RPC helpers skipping server-injected claim params.
-  - Embedded Local Dev Studio (`GET /studio`, non-production only) for SQL, NDJSON stream, SQL lint, dry-run, approvals, audit log, fingerprint telemetry, and MCP testing.
-  - SDKs: `@cloudsql/edge`, `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`, and zero-dependency `sdk/python` (Google ADK / LangGraph / OpenAI tool loaders).
+### 1. Core Serverless Data API & Drivers
+- **Multi-Protocol HTTP API:** `POST /v1/query`, `POST /v1/query/stream` (NDJSON), `POST /v1/batch` (atomic single-TX default), pinned HTTP transactions (`POST /v1/tx/{begin,id/query,id/commit,id/rollback}`), and binary WebSocket wire tunnel (`GET /v1/ws`).
+- **Auto-Generated REST CRUD (`/v1/rest/{entity}`):** Opt-in allowlisted table CRUD (`GET`, `POST`, `PATCH`, `DELETE`) with field-level write allowlists, RLS `SET LOCAL`, PII redaction, and RYOW bookmarks.
+- **Realtime SSE Event Push (`GET /v1/events`, `POST /v1/events/publish`):** Tenant-isolated Server-Sent Events with channel allowlists, subscriber caps, and keepalive heartbeats.
+- **Multi-Instance & Multi-Engine Routing:** Route across **PostgreSQL**, **MySQL**, and **SQL Server** (`github.com/microsoft/go-mssqldb`) via `database` body field or `X-CloudSQL-Database` header, restricted by JWT `allowed_databases` (`403 DATABASE_FORBIDDEN`).
+- **Smart Consistency & Caching:** **RYOW Bookmarks** (`X-CloudSQL-Bookmark`), **Replica-Lag Circuit Breaker** (`max_replica_lag_ms`), and **Regional SWR Cache** supporting both in-memory LRU and distributed **Memorystore Redis/Valkey L2 + Pub/Sub invalidation**.
+
+### 2. Agentic Safety, Recovery & Governance
+- **Zero-Trust Multi-Tenant RLS:** Verified JWT `attrs` / OIDC claims injected via transaction-local `SET LOCAL` + server-injected authenticated MCP params (`source: "claim.tenant_id"`).
+- **Policy-as-Code ABAC & Change Windows:** Declarative expression rules over `kind`, `channel`, `database`, `tenant`, `sub`, `hour_utc`, `weekday_utc`, `read_only`, and `attr.*` (e.g., freeze autonomous writes on weekends).
+- **Cumulative Agent Cost & Row-Scan Quotas:** Sliding-window per-principal/tenant DB cost and scanned-row budgets (`429 AGENT_QUOTA_EXCEEDED`).
+- **Pre-Flight `EXPLAIN` Cost Gate & Static SQL Linter:** Blocks full-table scans (`422 QUERY_COST_EXCEEDED`) and unfiltered `UPDATE`/`DELETE` (`403 UNFILTERED_WRITE_BLOCKED`), plus `POST /v1/sql/lint` & `cloudsql_lint_sql`.
+- **Transactional Dry-Run, 2-Phase Approvals & 1-Click Revert:** Preview writes inside `BEGIN ... ROLLBACK`, persist approvals in Cloud SQL `_cloudsql_edge_approvals` with HMAC-SHA256 `approval_token`, capture pre-image snapshots, and roll back committed writes via `POST /v1/approvals/{id}/revert` (`cloudsql_revert_approval`).
+- **Ephemeral Cloud SQL PITR Sandboxes:** Provision TTL-bounded Point-in-Time-Recovery clones via public Cloud SQL Admin API `sqladmin/v1` (`POST /v1/sandboxes`, `cloudsql_create_sandbox`) with automatic TTL reaping.
+- **Middleware PII Redaction & Prompt-Injection Fencing:** Column `deny`/`mask`/`hash`, regex scrubbing (SSN, Luhn cards, JWT, cloud keys), and `<untrusted_database_rows>` XML boundary tags.
+
+### 3. Agent Intelligence, Observability & DevEx
+- **1-Call Text-to-Hybrid-RAG:** Pass raw `query_text` to `POST /v1/vector/search` or `cloudsql_semantic_search`; gateway embeds via **Gemini `text-embedding-004`** (or offline `mock` embedder) and runs RLS-scoped `pgvector` + FTS RRF search.
+- **Verified Semantic Metrics Layer:** Expose governed read-only KPIs (`GET /v1/metrics-catalog`, `POST /v1/metrics-catalog/{name}/query`, `cloudsql_query_metric`) with server-injected tenant claims.
+- **Token-Budgeted Schema Search & Compact Output:** `cloudsql_search_schema` (BM25 + 1-hop FK graph compact DDL) + compact Markdown tables (50%+ token savings).
+- **Enterprise Telemetry:** **OpenTelemetry W3C `traceparent` tracing**, async **SIEM / BigQuery audit webhook**, immutable audit log (`GET /v1/audit`), SQL fingerprint & per-tenant attribution (`GET /v1/stats/queries`), live DB advisors (`GET /v1/advisors`), feature negotiation (`GET /v1/capabilities`), OpenAPI 3.1, live `/llms.txt`, and Prometheus `/metrics`.
+- **PR SQL Regression Gate (`cloudsql-edge gate` & `action.yml`):** Lint migration & query SQL in GitHub Actions with Markdown PR comments and configurable `--fail-on` severity.
+- **SDKs & IDE Tooling:** `@cloudsql/edge`, `@cloudsql/pg-ws` (drop-in `node-postgres` WebSocket shim), `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`, zero-dep `sdk/python` (Google ADK / LangGraph), `cloudsql-edge init`, `cloudsql-edge codegen`, and embedded dev-only `/studio`.
 
 ---
 
@@ -89,32 +102,42 @@ TOKEN=$(./bin/cloudsql-edge token mint \
   --attr tenant_id=acme)
 ```
 
-### 3. One-Command IDE Setup (`init`) & Typed Codegen (`codegen`)
+### 3. PR SQL Regression Gate (CLI & GitHub Action)
 ```bash
-./bin/cloudsql-edge init --client antigravity --url http://localhost:8080 --tenant-id acme
-./bin/cloudsql-edge codegen --config cloudsql-edge.example.yaml --out src/cloudsql-rpc.ts
+# Local CLI check
+./bin/cloudsql-edge gate --files "migrations/*.sql" --dialect postgres --fail-on error --markdown
+```
+```yaml
+# In .github/workflows/sql-gate.yml
+- uses: aBITnav/cloudsql-edge@main
+  with:
+    files: "migrations/*.sql"
+    dialect: postgres
+    fail-on: error
 ```
 
-### 4. TypeScript Edge SDK, Drizzle, Prisma & Vercel AI SDK
+### 4. TypeScript Edge SDK, Drop-In `@cloudsql/pg-ws`, Drizzle & Vercel AI SDK
 ```ts
 import { createClient, sql } from "@cloudsql/edge";
+import { Pool } from "@cloudsql/pg-ws";
 import { drizzle } from "@cloudsql/drizzle";
 import { loadCloudSQLTools } from "@cloudsql/ai-sdk";
 
 const client = createClient({ url: env.CLOUDSQL_EDGE_URL, token: env.CLOUDSQL_EDGE_TOKEN });
 
-// Cached read with SWR + singleflight + tag invalidation
-const users = await client.query(sql`SELECT id, email FROM users WHERE active = ${true}`, undefined, {
-  mode: "read",
-  cache: { ttlMs: 15_000, swrMs: 60_000, tags: ["users"] },
+// 1-Call Text-to-Hybrid-RAG (server-side Gemini embedding + RLS pgvector + FTS)
+const docs = await client.vectorSearch({ collection: "knowledge_base", queryText: "30-day refund policy", topK: 5 });
+
+// Verified Semantic Metric KPI & Multi-DB routing with RYOW bookmark
+const kpi = await client.queryMetric("active_tenant_users");
+const rows = await client.query(sql`SELECT id, email FROM users LIMIT 10`, undefined, {
+  database: "analytics",
+  bookmark: lastWriteBookmark,
 });
 
-// Safe transactional dry-run preview (BEGIN ... ROLLBACK)
-const preview = await client.dryRun(sql`UPDATE users SET active = ${false} WHERE id = ${1} RETURNING id`);
-
-// Static SQL lint & RLS-scoped pgvector hybrid search
-const lint = await client.lintSQL("SELECT * FROM users WHERE email ILIKE '%acme%'");
-const docs = await client.vectorSearch({ collection: "knowledge_base", embedding, hybridQuery: "refund policy", topK: 5 });
+// Drop-in node-postgres Pool over Edge HTTP/WebSocket
+const pool = new Pool({ url: env.CLOUDSQL_EDGE_URL, token: env.CLOUDSQL_EDGE_TOKEN });
+const res = await pool.query("SELECT id, name FROM users WHERE active = $1", [true]);
 
 // Drop-in Drizzle ORM or Vercel AI SDK agent tools
 const db = drizzle(client);
@@ -126,6 +149,8 @@ const agentTools = await loadCloudSQLTools(client);
 from cloudsql_edge import CloudSQLEdgeClient, load_agent_tools
 
 client = CloudSQLEdgeClient(url="https://cloudsql-edge.example.com", token=os.environ["CLOUDSQL_EDGE_TOKEN"])
+kpi = client.query_metric("active_tenant_users")
+rag = client.vector_search("knowledge_base", query_text="refund policy", top_k=5)
 tools = load_agent_tools(client)  # Ready for Google ADK / LangGraph agents!
 ```
 
@@ -135,6 +160,7 @@ tools = load_agent_tools(client)  # Ready for Google ADK / LangGraph agents!
 
 - **Terraform (Cloud Run v2 + Direct VPC Egress + Secret Manager + Least-Privilege IAM):** [`deploy/terraform/`](deploy/terraform/main.tf)
 - **Cloud Run YAML:** [`deploy/cloudrun/service.yaml`](deploy/cloudrun/service.yaml)
+- **GitHub Action (PR SQL Gate):** [`action.yml`](action.yml)
 - **Reference Config:** [`cloudsql-edge.example.yaml`](cloudsql-edge.example.yaml)
 - **Agent Docs:** [`AGENTS.md`](AGENTS.md) & [`llms.txt`](llms.txt)
 - **Companion Projects:** [`csql`](https://github.com/aBITnav/csql) (Go CLI + backup-verified migrations) & [`cloud-sql-rust-connector`](https://github.com/aBITnav/cloud-sql-rust-connector) (native async Rust mTLS + IAM crate).

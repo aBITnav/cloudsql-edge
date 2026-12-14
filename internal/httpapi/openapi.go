@@ -43,6 +43,8 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 						"mode":       map[string]any{"type": "string", "enum": []string{"auto", "read", "write"}, "default": "auto"},
 						"max_rows":        map[string]any{"type": "integer", "minimum": 1, "maximum": cfg.Guardrails.HardMaxRows},
 						"timeout_ms":      map[string]any{"type": "integer", "minimum": 100},
+						"database":        map[string]any{"type": "string", "description": "Optional logical database profile name for multi-instance routing (default: 'default')."},
+						"bookmark":        map[string]any{"type": "string", "description": "Optional Read-Your-Own-Writes (RYOW) consistency bookmark from a prior write."},
 						"dry_run":         map[string]any{"type": "boolean", "description": "Execute inside BEGIN ... ROLLBACK to preview affected rows without committing."},
 						"cache":           map[string]any{"type": "object", "properties": map[string]any{"ttl_ms": map[string]any{"type": "integer"}, "swr_ms": map[string]any{"type": "integer"}, "tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}},
 						"invalidate_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -203,6 +205,124 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Rejected"}},
 				},
 			},
+			"/v1/query/stream": map[string]any{
+				"post": map[string]any{
+					"operationId": "streamQueryNDJSON",
+					"summary":     "Execute a read-only SQL query and stream rows as NDJSON",
+					"responses":   map[string]any{"200": map[string]any{"description": "application/x-ndjson stream"}},
+				},
+			},
+			"/v1/sql/lint": map[string]any{
+				"post": map[string]any{
+					"operationId": "lintSQL",
+					"summary":     "Statically analyze SQL for safety, unfiltered writes, and performance pitfalls",
+					"responses":   map[string]any{"200": map[string]any{"description": "Static lint report"}},
+				},
+			},
+			"/v1/audit": map[string]any{
+				"get": map[string]any{
+					"operationId": "queryAuditLog",
+					"summary":     "Query the immutable secret-free audit log",
+					"responses":   map[string]any{"200": map[string]any{"description": "Audit events"}},
+				},
+			},
+			"/v1/stats/queries": map[string]any{
+				"get": map[string]any{
+					"operationId": "getQueryFingerprintStats",
+					"summary":     "Inspect normalized SQL fingerprint telemetry and per-tenant attribution",
+					"responses":   map[string]any{"200": map[string]any{"description": "Fingerprint and tenant telemetry"}},
+				},
+			},
+			"/v1/capabilities": map[string]any{
+				"get": map[string]any{
+					"operationId": "getCapabilities",
+					"summary":     "Feature negotiation metadata for SDKs and agents",
+					"responses":   map[string]any{"200": map[string]any{"description": "Gateway capabilities"}},
+				},
+			},
+			"/v1/approvals/{id}/revert": map[string]any{
+				"post": map[string]any{
+					"operationId": "revertApprovedMutation",
+					"summary":     "Execute the compensating revert_sql for an approved mutation",
+					"responses":   map[string]any{"200": map[string]any{"description": "Reverted"}},
+				},
+			},
+			"/v1/sandboxes": map[string]any{
+				"get": map[string]any{
+					"operationId": "listSandboxes",
+					"summary":     "List active ephemeral Cloud SQL PITR clone sandboxes",
+					"responses":   map[string]any{"200": map[string]any{"description": "Sandbox list"}},
+				},
+				"post": map[string]any{
+					"operationId": "createSandbox",
+					"summary":     "Provision a TTL-bounded ephemeral Cloud SQL PITR clone via Cloud SQL Admin API",
+					"responses":   map[string]any{"201": map[string]any{"description": "Sandbox created"}},
+				},
+			},
+			"/v1/sandboxes/{id}": map[string]any{
+				"delete": map[string]any{
+					"operationId": "deleteSandbox",
+					"summary":     "Destroy an ephemeral Cloud SQL PITR sandbox immediately",
+					"responses":   map[string]any{"200": map[string]any{"description": "Sandbox deleted"}},
+				},
+			},
+			"/v1/metrics-catalog": map[string]any{
+				"get": map[string]any{
+					"operationId": "listSemanticMetrics",
+					"summary":     "List vetted read-only semantic business KPIs",
+					"responses":   map[string]any{"200": map[string]any{"description": "Semantic metrics list"}},
+				},
+			},
+			"/v1/metrics-catalog/{name}/query": map[string]any{
+				"post": map[string]any{
+					"operationId": "querySemanticMetric",
+					"summary":     "Execute a vetted read-only semantic business KPI with server-injected RLS claims",
+					"responses":   map[string]any{"200": map[string]any{"description": "Metric query result"}},
+				},
+			},
+			"/v1/events": map[string]any{
+				"get": map[string]any{
+					"operationId": "subscribeRealtimeSSE",
+					"summary":     "Subscribe to tenant-scoped realtime Server-Sent Events (SSE)",
+					"responses":   map[string]any{"200": map[string]any{"description": "text/event-stream"}},
+				},
+			},
+			"/v1/events/publish": map[string]any{
+				"post": map[string]any{
+					"operationId": "publishRealtimeEvent",
+					"summary":     "Publish a tenant-scoped realtime notification to SSE subscribers",
+					"responses":   map[string]any{"200": map[string]any{"description": "Delivery receipt"}},
+				},
+			},
+			"/v1/rest/{entity}": map[string]any{
+				"get": map[string]any{
+					"operationId": "restListEntity",
+					"summary":     "List rows from an allowlisted Auto-REST entity with RLS and pagination",
+					"responses":   map[string]any{"200": map[string]any{"description": "Entity rows"}},
+				},
+				"post": map[string]any{
+					"operationId": "restCreateEntity",
+					"summary":     "Insert a row into an allowlisted Auto-REST entity with RYOW bookmark",
+					"responses":   map[string]any{"201": map[string]any{"description": "Created row"}},
+				},
+			},
+			"/v1/rest/{entity}/{id}": map[string]any{
+				"get": map[string]any{
+					"operationId": "restGetEntityByID",
+					"summary":     "Fetch a single row by primary key from an allowlisted Auto-REST entity",
+					"responses":   map[string]any{"200": map[string]any{"description": "Entity row"}},
+				},
+				"patch": map[string]any{
+					"operationId": "restPatchEntityByID",
+					"summary":     "Patch allowlisted writable fields on a single row by primary key",
+					"responses":   map[string]any{"200": map[string]any{"description": "Updated row"}},
+				},
+				"delete": map[string]any{
+					"operationId": "restDeleteEntityByID",
+					"summary":     "Delete a single row by primary key from an allowlisted Auto-REST entity",
+					"responses":   map[string]any{"200": map[string]any{"description": "Deleted row"}},
+				},
+			},
 			"/v1/cache/invalidate": map[string]any{
 				"post": map[string]any{
 					"operationId": "invalidateCacheTags",
@@ -273,8 +393,13 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	fmt.Fprintf(&b, "- JWT->RLS Session Injection: `%v`\n", cfg.Database.RLS.Enabled)
 	fmt.Fprintf(&b, "- Pre-Flight EXPLAIN Cost Gate: `%v`\n", cfg.Guardrails.CostGate.Enabled)
 	fmt.Fprintf(&b, "- Middleware PII Redaction: `%v` (MCP XML Fence: `%v`)\n", cfg.Guardrails.PII.Enabled, cfg.Guardrails.PII.FenceMCPOutput)
-	fmt.Fprintf(&b, "- Regional SWR Query Cache: `%v`\n", cfg.Cache.Enabled)
-	fmt.Fprintf(&b, "- 2-Phase Human Approvals: `%v`\n", cfg.Approvals.Enabled)
+	fmt.Fprintf(&b, "- Regional SWR Query Cache: `%v` (Backend: `%s`)\n", cfg.Cache.Enabled, cfg.Cache.Backend)
+	fmt.Fprintf(&b, "- 2-Phase Human Approvals & 1-Click Revert: `%v` (Backend: `%s`)\n", cfg.Approvals.Enabled, cfg.Approvals.Backend)
+	fmt.Fprintf(&b, "- Ephemeral Cloud SQL PITR Sandboxes: `%v`\n", cfg.Sandbox.Enabled)
+	fmt.Fprintf(&b, "- Verified Semantic Metrics Layer: `%v`\n", cfg.MetricsLayer.Enabled)
+	fmt.Fprintf(&b, "- Realtime SSE Event Push: `%v`\n", cfg.Realtime.Enabled)
+	fmt.Fprintf(&b, "- Auto-Generated REST CRUD Layer: `%v`\n", cfg.REST.Enabled)
+	fmt.Fprintf(&b, "- OpenTelemetry W3C Tracing: `%v`\n", cfg.Tracing.Enabled)
 	fmt.Fprintf(&b, "- Interactive HTTP Transactions: `%v`\n", cfg.Tx.Enabled)
 	fmt.Fprintf(&b, "- WebSocket Wire Tunnel: `%v`\n", cfg.WebSocket.Enabled)
 	fmt.Fprintf(&b, "- Native MCP Server (`/mcp`): `%v` (Compact Output: `%v`)\n\n", cfg.MCP.Enabled, cfg.MCP.CompactOutput)
@@ -284,15 +409,22 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	b.WriteString("For WebSocket upgrades in edge/browser runtimes: `Sec-WebSocket-Protocol: cloudsql-edge.v1, bearer.<token>`.\n\n")
 
 	b.WriteString("## Endpoints\n")
-	b.WriteString("- `POST /v1/query` — `{ \"sql\": \"SELECT ... WHERE id = $1\", \"params\": [1], \"row_format\": \"object\"|\"array\", \"mode\": \"auto\"|\"read\"|\"write\", \"dry_run\": false, \"cache\": {\"ttl_ms\": 10000, \"tags\": [\"users\"]} }`\n")
+	b.WriteString("- `POST /v1/query` — `{ \"sql\": \"SELECT ... WHERE id = $1\", \"params\": [1], \"database\": \"default\", \"bookmark\": \"ryow_...\", \"row_format\": \"object\"|\"array\", \"mode\": \"auto\"|\"read\"|\"write\", \"dry_run\": false, \"cache\": {\"ttl_ms\": 10000, \"tags\": [\"users\"]} }`\n")
+	b.WriteString("- `POST /v1/query/stream` — NDJSON row streaming (`application/x-ndjson`)\n")
 	b.WriteString("- `POST /v1/batch` — `{ \"atomic\": true, \"statements\": [{ \"sql\": \"...\", \"params\": [] }] }`\n")
 	b.WriteString("- `POST /v1/tx/begin` -> `{ \"tx_id\": \"tx_...\" }`, then `POST /v1/tx/{id}/query`, `POST /v1/tx/{id}/commit`, `POST /v1/tx/{id}/rollback`\n")
 	b.WriteString("- `GET /v1/schema/search?q=...&neighbors=true`, `GET /v1/schema`, `GET /v1/schema/{table}` — Semantic & structural schema discovery\n")
-	b.WriteString("- `POST /v1/vector/search` — RLS-enforced hybrid `pgvector` + FTS search\n")
+	b.WriteString("- `POST /v1/sql/lint` — Static SQL safety & performance linter\n")
+	b.WriteString("- `POST /v1/vector/search` — RLS-enforced hybrid `pgvector` + FTS search (supports raw `query_text` via server-side embeddings or client `embedding`)\n")
+	b.WriteString("- `GET /v1/metrics-catalog`, `POST /v1/metrics-catalog/{name}/query` — Verified Semantic KPI Layer\n")
 	b.WriteString("- `GET /v1/advisors` — Live slow query digests & security/performance advisor findings\n")
-	b.WriteString("- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/reject` — 2-phase human-in-the-loop mutation approvals\n")
-	b.WriteString("- `POST /v1/cache/invalidate` — Tag-based SWR cache invalidation\n")
-	b.WriteString("- `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`cloudsql_search_schema`, `cloudsql_dry_run_mutation`, `cloudsql_explain_query`, `cloudsql_semantic_search`, `cloudsql_slow_queries`, `cloudsql_health_advisors`, plus declarative tools)\n")
+	b.WriteString("- `GET /v1/audit`, `GET /v1/stats/queries`, `GET /v1/capabilities` — Immutable audit log, SQL fingerprint telemetry & feature negotiation\n")
+	b.WriteString("- `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/reject`, `POST /v1/approvals/{id}/revert` — 2-phase human approvals & 1-click revert\n")
+	b.WriteString("- `GET /v1/sandboxes`, `POST /v1/sandboxes`, `DELETE /v1/sandboxes/{id}` — Ephemeral Cloud SQL PITR clone sandboxes\n")
+	b.WriteString("- `GET /v1/events?channel=...`, `POST /v1/events/publish` — Tenant-scoped Realtime SSE push\n")
+	b.WriteString("- `GET|POST /v1/rest/{entity}`, `GET|PATCH|DELETE /v1/rest/{entity}/{id}` — Auto-generated allowlisted REST CRUD\n")
+	b.WriteString("- `POST /v1/cache/invalidate` — Tag-based SWR cache invalidation (local or Memorystore Redis/Valkey)\n")
+	b.WriteString("- `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`cloudsql_search_schema`, `cloudsql_lint_sql`, `cloudsql_dry_run_mutation`, `cloudsql_explain_query`, `cloudsql_semantic_search`, `cloudsql_query_metric`, `cloudsql_create_sandbox`, `cloudsql_delete_sandbox`, `cloudsql_revert_approval`, `cloudsql_slow_queries`, `cloudsql_health_advisors`, `cloudsql_audit_log`, plus declarative tools)\n")
 	b.WriteString("- `GET /openapi.json` — OpenAPI 3.1 schema\n")
 	b.WriteString("- `GET /healthz`, `GET /readyz`, `GET /metrics` — Health & Prometheus observability\n\n")
 
