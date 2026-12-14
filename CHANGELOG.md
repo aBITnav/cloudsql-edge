@@ -2,6 +2,22 @@
 
 All notable changes to `cloudsql-edge` are documented in this file.
 
+## [3.0.0] — Google Cloud Agentic & Enterprise Infrastructure Platform
+
+### Added
+- **Native Google Agent2Agent (`A2A`) Protocol:** `GET /.well-known/agent.json` Agent Card + `POST /a2a` (`tasks/send`, SSE `tasks/sendSubscribe`, `tasks/get`, `tasks/cancel`).
+- **Managed Agent Memory Bank & ADK Session Persistence:** Tenant-isolated Working/Episodic/Semantic memory (`/v1/memory/*`, `cloudsql_memory_put|search|forget`) with exponential recency decay and PII/prompt-injection poisoning scrub, plus `/v1/sessions/*` and Python ADK `CloudSQLEdgeSessionService` & `CloudSQLEdgeMemoryService`.
+- **Tenant-Isolated Vector Semantic Cache:** Cosine-similarity RAG cache (`cache.semantic`, `X-CloudSQL-Cache: SEMANTIC_HIT`, `X-CloudSQL-Semantic-Score`).
+- **Google Cloud IAP ES256 JWT Verification (`X-Goog-IAP-JWT-Assertion`):** Real ECDSA P-256 JWKS verification mapping Google identity claims straight into Cloud SQL RLS `SET LOCAL`.
+- **Zero-Downtime Hot-Reload & Secret Manager Rotation:** Thread-safe dual-key rotation via `SIGHUP`, `POST /v1/admin/reload`, and public Google Secret Manager REST v1 polling (`internal/gcp/secretmanager.go`).
+- **Multi-Read-Replica Lag-Weighted Pool:** `read_replica_instances` / `read_replica_dsns` with live `ReplicaLagMS` + EWMA latency scoring and circuit breaking (`internal/db/replica_pool.go`).
+- **CloudEvents v1.0 / Eventarc & Cloud Tasks REST v2 Dispatcher:** Binary/structured CloudEvents receiver (`POST /v1/cloudevents`), Eventarc CDC emitter, and async job enqueue (`POST /v1/jobs/dispatch`).
+- **Backup-Verified Online Migration Runner:** `cloudsql-edge migrate` & `POST /v1/migrations/run` verifying Cloud SQL `sqladmin/v1` backups & PITR, blocking non-`CONCURRENTLY` index lock hazards, and applying `SET LOCAL lock_timeout`.
+- **Federated Cloud SQL ↔ BigQuery Bridge:** Governed read-only `POST /v1/federated/query` & `cloudsql_federated_query` with verified `@tenant_id` parameter injection and `maximumBytesBilled` caps.
+- **Agentic FinOps & Chargeback Attribution:** `GET /v1/finops/attribution?format=json|csv&group_by=tenant|principal|workflow` & `cloudsql_finops_report` tracking `X-CloudSQL-Workflow-Id` costs and cache savings.
+- **PII-Safe Synthetic Seed Generator & PITR Sandbox Anonymizer:** FK-topologically-ordered `cloudsql-edge seed` + sandbox-only (`sbx_*`) `POST /v1/sandboxes/{id}/anonymize`.
+- **Google Cloud DLP Adapter & Index Recommendation Engine:** Optional Cloud DLP REST v2 `content:deidentify` + `GET /v1/advisors/indexes` & `cloudsql_recommend_indexes` synthesizing `CREATE INDEX CONCURRENTLY` DDL.
+
 ## [2.0.0] — MCP 2026, Auto-GraphQL, Live Postgres CDC, Eval Harness & Governed PG Wire
 
 ### Added

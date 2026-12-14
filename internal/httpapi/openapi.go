@@ -240,6 +240,98 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Gateway capabilities"}},
 				},
 			},
+			"/.well-known/agent.json": map[string]any{
+				"get": map[string]any{
+					"operationId": "a2aAgentCard",
+					"summary":     "Google Agent2Agent (A2A) Agent Card discovery",
+					"security":    []map[string]any{},
+					"responses":   map[string]any{"200": map[string]any{"description": "A2A Agent Card"}},
+				},
+			},
+			"/a2a": map[string]any{
+				"post": map[string]any{
+					"operationId": "a2aJsonRpc",
+					"summary":     "Google Agent2Agent (A2A) JSON-RPC 2.0 & SSE tasks/sendSubscribe endpoint",
+					"responses":   map[string]any{"200": map[string]any{"description": "A2A task result or SSE stream"}},
+				},
+			},
+			"/v1/memory": map[string]any{
+				"post": map[string]any{
+					"operationId": "putAgentMemory",
+					"summary":     "Store a tenant-isolated Working/Episodic/Semantic memory entry with poisoning scrub",
+					"responses":   map[string]any{"201": map[string]any{"description": "Stored memory entry"}},
+				},
+			},
+			"/v1/memory/search": map[string]any{
+				"post": map[string]any{
+					"operationId": "searchAgentMemory",
+					"summary":     "Time-decayed hybrid semantic + keyword retrieval over tenant-isolated agent memory",
+					"responses":   map[string]any{"200": map[string]any{"description": "Ranked memory entries"}},
+				},
+			},
+			"/v1/sessions": map[string]any{
+				"post": map[string]any{
+					"operationId": "createADKSession",
+					"summary":     "Create a tenant-scoped persistent ADK agent session",
+					"responses":   map[string]any{"201": map[string]any{"description": "Session created"}},
+				},
+			},
+			"/v1/cloudevents": map[string]any{
+				"post": map[string]any{
+					"operationId": "receiveCloudEvent",
+					"summary":     "Receive CNCF CloudEvents v1.0 / Google Eventarc triggers",
+					"responses":   map[string]any{"202": map[string]any{"description": "CloudEvent accepted"}},
+				},
+			},
+			"/v1/jobs/dispatch": map[string]any{
+				"post": map[string]any{
+					"operationId": "dispatchCloudTaskJob",
+					"summary":     "Enqueue a durable async job via Google Cloud Tasks REST v2",
+					"responses":   map[string]any{"202": map[string]any{"description": "Cloud Task enqueued"}},
+				},
+			},
+			"/v1/migrations/run": map[string]any{
+				"post": map[string]any{
+					"operationId": "runBackupVerifiedMigration",
+					"summary":     "Execute Cloud SQL backup-verified, lock-timeout-bounded online DDL migrations",
+					"responses":   map[string]any{"200": map[string]any{"description": "Migration report"}},
+				},
+			},
+			"/v1/federated/query": map[string]any{
+				"post": map[string]any{
+					"operationId": "executeFederatedBigQuery",
+					"summary":     "Execute a governed read-only BigQuery / EXTERNAL_QUERY with @tenant_id injection",
+					"responses":   map[string]any{"200": map[string]any{"description": "Federated query rows"}},
+				},
+			},
+			"/v1/finops/attribution": map[string]any{
+				"get": map[string]any{
+					"operationId": "getFinOpsAttribution",
+					"summary":     "Export Agentic FinOps cost & cache-savings attribution by tenant, principal, or workflow (JSON/CSV)",
+					"responses":   map[string]any{"200": map[string]any{"description": "FinOps attribution report"}},
+				},
+			},
+			"/v1/advisors/indexes": map[string]any{
+				"get": map[string]any{
+					"operationId": "getIndexRecommendations",
+					"summary":     "Synthesize CREATE INDEX CONCURRENTLY DDL recommendations from FKs, slow queries, and plan regressions",
+					"responses":   map[string]any{"200": map[string]any{"description": "Index recommendations"}},
+				},
+			},
+			"/v1/sandboxes/{id}/anonymize": map[string]any{
+				"post": map[string]any{
+					"operationId": "anonymizeSandbox",
+					"summary":     "Scrub PII columns strictly inside an active ephemeral PITR sandbox (sbx_*)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Anonymization report"}},
+				},
+			},
+			"/v1/admin/reload": map[string]any{
+				"post": map[string]any{
+					"operationId": "adminHotReload",
+					"summary":     "Zero-downtime signing-key rotation & hot-reload (requires admin scope)",
+					"responses":   map[string]any{"200": map[string]any{"description": "Reloaded"}},
+				},
+			},
 			"/.well-known/oauth-protected-resource": map[string]any{
 				"get": map[string]any{
 					"operationId": "oauthProtectedResourceMetadata",
@@ -466,6 +558,11 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	b.WriteString("- `POST /v1/graphql` — Auto-generated GraphQL (Relay connections, batched FK joins, introspection, mutations)\n")
 	b.WriteString("- `GET /v1/plans/regressions` — EXPLAIN baseline plan drift & regression alerts\n")
 	b.WriteString("- `POST /v1/cache/invalidate` — Tag-based SWR cache invalidation (local or Memorystore Redis/Valkey)\n")
+	b.WriteString("- `GET /.well-known/agent.json`, `POST /a2a` — Google Agent2Agent (A2A) specialist data agent (`tasks/send`, `tasks/sendSubscribe`)\n")
+	b.WriteString("- `POST /v1/memory`, `POST /v1/memory/search`, `DELETE /v1/memory/{id}`, `/v1/sessions/*` — Tenant-isolated Agent Memory Bank & ADK Sessions\n")
+	b.WriteString("- `POST /v1/cloudevents`, `POST /v1/jobs/dispatch` — CloudEvents v1.0 / Eventarc receiver & Cloud Tasks REST v2 dispatcher\n")
+	b.WriteString("- `POST /v1/migrations/run`, `POST /v1/sandboxes/{id}/anonymize` — Backup-verified online DDL migrations & PII-safe sandbox anonymizer\n")
+	b.WriteString("- `POST /v1/federated/query`, `GET /v1/finops/attribution`, `GET /v1/advisors/indexes`, `POST /v1/admin/reload` — BigQuery federated bridge, FinOps attribution, Index Advisor & zero-downtime key rotation\n")
 	b.WriteString("- `GET /.well-known/oauth-protected-resource` — MCP 2026 RFC 9728 OAuth 2.1 metadata\n")
 	b.WriteString("- `GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback` — ChatOps & MCP Elicitation approvals\n")
 	b.WriteString("- `POST /mcp` — Streamable HTTP MCP 2026 JSON-RPC 2.0 (`tools/*`, `resources/*`, `prompts/*`, `tasks/*`, stateless `Mcp-Method`/`Mcp-Name` headers)\n")

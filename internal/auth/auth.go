@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
@@ -170,14 +171,16 @@ type hashedAPIKey struct {
 	allowedDatabases []string
 }
 
-// Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, and static API keys.
+// Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, Cloud IAP ES256, and static API keys.
 type Authenticator struct {
-	cfg       config.AuthConfig
-	keysByID  map[string][]byte
-	ordered   []config.SigningKey
-	apiKeys   []hashedAPIKey
-	oidcVal   OIDCValidator
-	nowFunc   func() time.Time
+	cfg      config.AuthConfig
+	mu       sync.RWMutex
+	keysByID map[string][]byte
+	ordered  []config.SigningKey
+	apiKeys  []hashedAPIKey
+	oidcVal  OIDCValidator
+	iapVal   *IAPVerifier
+	nowFunc  func() time.Time
 }
 
 // NewAuthenticator creates an Authenticator from config.
@@ -185,11 +188,16 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 	if oidcVal == nil {
 		oidcVal = defaultOIDCValidator{}
 	}
+	var iapVal *IAPVerifier
+	if cfg.IAP.Enabled {
+		iapVal = NewIAPVerifier(cfg.IAP, nil)
+	}
 	a := &Authenticator{
 		cfg:      cfg,
 		keysByID: make(map[string][]byte, len(cfg.SigningKeys)),
 		ordered:  append([]config.SigningKey(nil), cfg.SigningKeys...),
 		oidcVal:  oidcVal,
+		iapVal:   iapVal,
 		nowFunc:  time.Now,
 	}
 	for _, k := range cfg.SigningKeys {
@@ -232,15 +240,73 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 	return a, nil
 }
 
+// SetIAPVerifier overrides the Cloud IAP ES256 verifier (useful for injecting test JWKS keys).
+func (a *Authenticator) SetIAPVerifier(v *IAPVerifier) {
+	a.mu.Lock()
+	a.iapVal = v
+	a.mu.Unlock()
+}
+
+// SwapSigningKeys atomically replaces active HMAC signing keys for zero-downtime rotation (SIGHUP / Secret Manager).
+func (a *Authenticator) SwapSigningKeys(keys []config.SigningKey) error {
+	if len(keys) == 0 {
+		return errors.New("at least one signing key is required")
+	}
+	nextMap := make(map[string][]byte, len(keys))
+	for _, k := range keys {
+		if k.KeyID == "" || len(k.Secret) < 32 {
+			return fmt.Errorf("invalid signing key %q (secret must be >=32 chars)", k.KeyID)
+		}
+		nextMap[k.KeyID] = []byte(k.Secret)
+	}
+	a.mu.Lock()
+	a.keysByID = nextMap
+	a.ordered = append([]config.SigningKey(nil), keys...)
+	a.mu.Unlock()
+	return nil
+}
+
+// RotateSigningKey prepends a new primary signing key while keeping previous keys valid (dual-key grace overlap).
+func (a *Authenticator) RotateSigningKey(newKey config.SigningKey, maxRetained int) error {
+	if newKey.KeyID == "" || len(newKey.Secret) < 32 {
+		return errors.New("rotated signing key must have key_id and >=32 char secret")
+	}
+	if maxRetained <= 0 {
+		maxRetained = 2
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := []config.SigningKey{newKey}
+	for _, existing := range a.ordered {
+		if existing.KeyID == newKey.KeyID {
+			continue
+		}
+		if len(next) >= maxRetained {
+			break
+		}
+		next = append(next, existing)
+	}
+	nextMap := make(map[string][]byte, len(next))
+	for _, k := range next {
+		nextMap[k.KeyID] = []byte(k.Secret)
+	}
+	a.ordered = next
+	a.keysByID = nextMap
+	return nil
+}
+
 // MintToken creates a signed HS256 edge JWT using the specified keyID (or the first configured key).
 func (a *Authenticator) MintToken(keyID string, claims Claims) (string, error) {
+	a.mu.RLock()
 	if len(a.ordered) == 0 {
+		a.mu.RUnlock()
 		return "", errors.New("no signing_keys configured")
 	}
 	if keyID == "" {
 		keyID = a.ordered[0].KeyID
 	}
 	secret, ok := a.keysByID[keyID]
+	a.mu.RUnlock()
 	if !ok {
 		return "", fmt.Errorf("unknown signing key_id %q", keyID)
 	}
@@ -279,8 +345,18 @@ func (a *Authenticator) MintToken(keyID string, claims Claims) (string, error) {
 	return signingInput + "." + enc.EncodeToString(sig), nil
 }
 
-// AuthenticateRequest extracts and validates credentials from an HTTP request.
+// AuthenticateRequest extracts and validates credentials from an HTTP request
+// (Bearer / API Key, or Google Cloud IAP X-Goog-IAP-JWT-Assertion).
 func (a *Authenticator) AuthenticateRequest(ctx context.Context, r *http.Request) (Principal, error) {
+	a.mu.RLock()
+	iap := a.iapVal
+	a.mu.RUnlock()
+	if iap != nil {
+		if iapJWT := strings.TrimSpace(r.Header.Get(iapHeaderName)); iapJWT != "" {
+			return iap.Verify(ctx, iapJWT)
+		}
+	}
+
 	token := ExtractToken(r)
 	if token == "" {
 		if a.cfg.AllowInsecureDev {
@@ -327,7 +403,10 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, rawToken string) 
 	if len(parts) == 3 {
 		hdr, err := decodeJWTHeader(parts[0])
 		if err == nil {
-			if hdr.Alg == "HS256" && len(a.keysByID) > 0 {
+			a.mu.RLock()
+			hasKeys := len(a.keysByID) > 0
+			a.mu.RUnlock()
+			if hdr.Alg == "HS256" && hasKeys {
 				return a.verifyHMACJWT(parts, hdr)
 			}
 			if hdr.Alg == "RS256" && a.cfg.OIDC.Enabled {
@@ -354,6 +433,7 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 	var matchedKID string
 	verified := false
 
+	a.mu.RLock()
 	if hdr.Kid != "" {
 		if secret, ok := a.keysByID[hdr.Kid]; ok {
 			expected := computeHMACSHA256(signingInput, secret)
@@ -373,6 +453,7 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 			}
 		}
 	}
+	a.mu.RUnlock()
 	if !verified {
 		return Principal{}, ErrInvalidToken
 	}

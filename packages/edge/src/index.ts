@@ -569,6 +569,63 @@ export class CloudSQLEdgeClient {
     return this.mcp("tasks/get", { task_id: taskId });
   }
 
+  /** Delegate a task to cloudsql-edge's native Google A2A specialist data agent (`POST /a2a`). */
+  async a2aSend(text: string, data?: Record<string, unknown>, sessionId?: string): Promise<Record<string, unknown>> {
+    const parts: Array<Record<string, unknown>> = [{ type: "text", text }];
+    if (data) parts.push({ type: "data", data });
+    const resp = await this.request<{ result?: Record<string, unknown> }>("POST", "/a2a", {
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "tasks/send",
+      params: { ...(sessionId ? { sessionId } : {}), message: { role: "user", parts } },
+    });
+    return resp.result ?? resp;
+  }
+
+  /** Store a tenant-isolated Working/Episodic/Semantic memory entry. */
+  async memoryPut(content: string, opts?: { userId?: string; tier?: "working" | "episodic" | "semantic"; ttlSeconds?: number; metadata?: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/memory", {
+      content,
+      tier: opts?.tier ?? "episodic",
+      ...(opts?.userId ? { user_id: opts.userId } : {}),
+      ...(opts?.ttlSeconds !== undefined ? { ttl_seconds: opts.ttlSeconds } : {}),
+      ...(opts?.metadata ? { metadata: opts.metadata } : {}),
+    });
+  }
+
+  /** Search tenant-isolated agent memory using time-decayed semantic + keyword ranking. */
+  async memorySearch(query: string, opts?: { userId?: string; tier?: string; topK?: number }): Promise<{ entries: Record<string, unknown>[]; count: number }> {
+    return this.request("POST", "/v1/memory/search", {
+      query,
+      top_k: opts?.topK ?? 5,
+      ...(opts?.userId ? { user_id: opts.userId } : {}),
+      ...(opts?.tier ? { tier: opts.tier } : {}),
+    });
+  }
+
+  /** Execute a governed read-only Cloud SQL <-> BigQuery federated query. */
+  async federatedQuery<TRow = Record<string, unknown>>(sqlText: string, maxBytesBilled?: number): Promise<QueryResult<TRow>> {
+    return this.request("POST", "/v1/federated/query", {
+      sql: sqlText,
+      ...(maxBytesBilled !== undefined ? { max_bytes_billed: maxBytesBilled } : {}),
+    });
+  }
+
+  /** Fetch Agentic FinOps cost & cache-savings attribution report. */
+  async finopsReport(groupBy: "tenant" | "principal" | "workflow" = "tenant"): Promise<Record<string, unknown>> {
+    return this.request("GET", `/v1/finops/attribution?group_by=${encodeURIComponent(groupBy)}`, undefined, { retryable: true });
+  }
+
+  /** Synthesize CREATE INDEX CONCURRENTLY recommendations from FKs, slow queries & plan regressions. */
+  async recommendIndexes(): Promise<{ dialect: Dialect; recommendations: Record<string, unknown>[]; count: number }> {
+    return this.request("GET", "/v1/advisors/indexes", undefined, { retryable: true });
+  }
+
+  /** Anonymize PII columns strictly inside an ephemeral PITR sandbox (`sbx_*`). */
+  async anonymizeSandbox(sandboxId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/anonymize`, {});
+  }
+
   /** Reject a pending mutation proposal. */
   async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
     return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});

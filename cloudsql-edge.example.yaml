@@ -22,6 +22,7 @@ database:
   engine: postgres # postgres | mysql | sqlserver | mock
   instance: "my-gcp-project:us-central1:prod-pg"
   read_replica_instance: "my-gcp-project:us-central1:prod-pg-replica"
+  read_replica_instances: [] # Optional multi-replica lag-weighted pool (e.g. ["proj:us-central1:rep-a", "proj:us-central1:rep-b"])
   database: "appdb"
   user: "cloudsql-edge-sa@my-gcp-project.iam"
   iam_auth: true
@@ -83,6 +84,16 @@ auth:
       - "https://accounts.google.com"
     scopes_supported: ["query:read", "query:write", "tx", "mcp", "approve"]
     require_resource_audience: false # Set true to strictly enforce RFC 8707 aud == resource_url
+  iap:
+    enabled: false # Set true behind Google Cloud Load Balancer + Identity-Aware Proxy (X-Goog-IAP-JWT-Assertion)
+    audience: "/projects/123456789/global/backendServices/987654321"
+    allowed_domains: ["example.com"]
+    default_scopes: ["query:read", "query:write", "mcp"]
+  secret_rotation:
+    enabled: false # Zero-downtime Google Secret Manager dual-key polling (or send SIGHUP / POST /v1/admin/reload)
+    project: "my-gcp-project"
+    secret_name: "cloudsql-edge-signing-key"
+    poll_interval: 5m
 
 guardrails:
   default_max_rows: 1000
@@ -127,6 +138,10 @@ guardrails:
     apply_to_mcp: true
     scrub_patterns: true
     fence_mcp_output: true
+    dlp:
+      enabled: false # Optional Google Cloud DLP REST v2 content:deidentify for HIPAA/PCI infoTypes
+      project: "my-gcp-project"
+      info_types: ["PERSON_NAME", "US_SOCIAL_SECURITY_NUMBER", "CREDIT_CARD_NUMBER", "MEDICAL_RECORD_NUMBER"]
     columns:
       - column: "*.password_hash"
         action: deny
@@ -167,6 +182,11 @@ cache:
   max_entries: 2048
   default_ttl: 10s
   default_swr: 60s
+  semantic:
+    enabled: true # Tenant-isolated cosine-similarity cache for repeat agent RAG queries
+    min_similarity: 0.95
+    max_entries: 1024
+    ttl: 60s
 
 vector:
   enabled: true
@@ -216,6 +236,7 @@ realtime:
   postgres_listen: false # Set true to bridge live Postgres LISTEN/NOTIFY into SSE/webhooks/PubSub
   cdc_webhook_url: "" # Optional webhook URL receiving normalized CDC/NOTIFY JSON events
   pubsub_endpoint: "" # Optional Google Cloud Pub/Sub REST topic publish URL
+  eventarc_endpoint: "" # Optional Google Eventarc CloudEvents v1.0 HTTP receiver URL
 
 rest:
   enabled: true
@@ -234,6 +255,48 @@ graphql:
   max_depth: 5
   max_complexity: 100
   enable_introspection: true
+
+a2a:
+  enabled: true
+  agent_name: "Cloud SQL Edge Data Specialist Agent"
+  description: "Zero-trust Google Cloud SQL specialist agent for A2A peer delegation"
+  provider_org: "my-org"
+
+memory:
+  enabled: true
+  default_ttl: 168h
+  max_entries_per_tenant: 1000
+  decay_lambda_per_hour: 0.01
+  scrub_poisoning: true
+
+cloud_tasks:
+  enabled: false # Enable to dispatch durable retryable SQL/agent jobs via Google Cloud Tasks REST v2
+  project: "my-gcp-project"
+  location: "us-central1"
+  queue: "cloudsql-edge-jobs"
+  target_base_url: "https://cloudsql-edge.example.com"
+  service_account: "cloudsql-edge-sa@my-gcp-project.iam.gserviceaccount.com"
+
+migrations:
+  enabled: true
+  project: "my-gcp-project"
+  instance: "prod-pg"
+  max_backup_age: 24h
+  lock_timeout: 3s
+  statement_timeout: 30s
+  require_pitr: true
+
+bigquery:
+  enabled: false # Enable governed read-only Cloud SQL <-> BigQuery federated queries
+  project: "my-gcp-project"
+  location: "US"
+  max_bytes_billed: 1073741824 # 1 GiB hard cost cap
+
+finops:
+  enabled: true
+  usd_per_db_second: 0.00012
+  usd_per_million_rows: 0.05
+  usd_per_1k_embeddings: 0.025
 
 pgwire:
   enabled: false # Set true or pass --pg-wire-listen :5432 for governed psql/BI wire access

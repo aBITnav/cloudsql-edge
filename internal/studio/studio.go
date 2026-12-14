@@ -82,6 +82,9 @@ const studioHTML = `<!doctype html>
       <button class="secondary" onclick="runGraphQL()">GraphQL Query</button>
       <button class="secondary" onclick="loadPlanRegressions()">Plan Regressions</button>
       <button class="secondary" onclick="loadOAuthMeta()">OAuth 2.1 Meta</button>
+      <button class="secondary" onclick="loadAgentCard()">A2A Agent Card</button>
+      <button class="secondary" onclick="loadFinOps()">FinOps</button>
+      <button class="secondary" onclick="loadIndexAdvisor()">Index Advisor</button>
       <input id="sseChannel" value="orders_changed" placeholder="SSE channel" style="width:140px" />
       <button class="secondary" onclick="publishSSE()">Publish SSE Event</button>
     </div>
@@ -177,6 +180,18 @@ const studioHTML = `<!doctype html>
   }
   async function loadOAuthMeta() {
     const res = await fetch('/.well-known/oauth-protected-resource');
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadAgentCard() {
+    const res = await fetch('/.well-known/agent.json');
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadFinOps() {
+    const res = await fetch('/v1/finops/attribution?group_by=tenant', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadIndexAdvisor() {
+    const res = await fetch('/v1/advisors/indexes', { headers: hdrs() });
     document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
   }
   async function publishSSE() {

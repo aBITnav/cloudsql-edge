@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -148,6 +149,15 @@ func (c *CDCBridge) DispatchNotification(ctx context.Context, n Notification) (C
 	}
 	if strings.TrimSpace(c.cfg.PubSubEndpoint) != "" {
 		c.publishPubSub(ctx, c.cfg.PubSubEndpoint, ev)
+	}
+	if strings.TrimSpace(c.cfg.EventarcEndpoint) != "" {
+		ce := gcp.NewCloudEvent("//cloudsql-edge/cdc", "com.cloudsql.edge.cdc.row_changed", ev.Table, ev.Tenant, map[string]any{
+			"channel":   ev.Channel,
+			"table":     ev.Table,
+			"operation": ev.Operation,
+			"record":    ev.Record,
+		})
+		_ = gcp.EmitCloudEvent(ctx, c.httpClient, c.cfg.EventarcEndpoint, ce)
 	}
 	return ev, delivered
 }

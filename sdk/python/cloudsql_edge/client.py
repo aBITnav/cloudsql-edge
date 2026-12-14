@@ -255,6 +255,83 @@ class CloudSQLEdgeClient:
     def mcp_task_get(self, task_id: str) -> Any:
         return self.mcp("tasks/get", {"task_id": task_id})
 
+    # --- v3.0 GCP-Native & Agentic Methods ---
+
+    def a2a_send(self, text: str, *, data: dict[str, Any] | None = None, session_id: str | None = None) -> dict[str, Any]:
+        parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        if data:
+            parts.append({"type": "data", "data": data})
+        params: dict[str, Any] = {"message": {"role": "user", "parts": parts}}
+        if session_id:
+            params["sessionId"] = session_id
+        resp = self._request("POST", "/a2a", {"jsonrpc": "2.0", "id": 1, "method": "tasks/send", "params": params})
+        return resp.get("result", resp)
+
+    def memory_put(self, content: str, *, user_id: str = "", tier: str = "episodic", metadata: dict[str, Any] | None = None, ttl_seconds: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"content": content, "tier": tier}
+        if user_id:
+            body["user_id"] = user_id
+        if metadata:
+            body["metadata"] = metadata
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        return self._request("POST", "/v1/memory", body)
+
+    def memory_search(self, query: str, *, user_id: str = "", tier: str | None = None, top_k: int = 5) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": query, "top_k": top_k}
+        if user_id:
+            body["user_id"] = user_id
+        if tier:
+            body["tier"] = tier
+        return self._request("POST", "/v1/memory/search", body)
+
+    def memory_forget(self, memory_id: str, *, user_id: str = "") -> dict[str, Any]:
+        qs = f"?user_id={urllib.parse.quote(user_id)}" if user_id else ""
+        return self._request("DELETE", f"/v1/memory/{urllib.parse.quote(memory_id)}{qs}")
+
+    def create_session(self, *, app_name: str = "cloudsql-agent", user_id: str = "", state: dict[str, Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"app_name": app_name, "state": state or {}}
+        if user_id:
+            body["user_id"] = user_id
+        return self._request("POST", "/v1/sessions", body)
+
+    def get_session(self, session_id: str, *, user_id: str = "") -> dict[str, Any]:
+        qs = f"?user_id={urllib.parse.quote(user_id)}" if user_id else ""
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id)}{qs}")
+
+    def append_session_event(self, session_id: str, *, author: str, content: str, user_id: str = "", state_delta: dict[str, Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"author": author, "content": content}
+        if user_id:
+            body["user_id"] = user_id
+        if state_delta:
+            body["state_delta"] = state_delta
+        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session_id)}/events", body)
+
+    def delete_session(self, session_id: str, *, user_id: str = "") -> dict[str, Any]:
+        qs = f"?user_id={urllib.parse.quote(user_id)}" if user_id else ""
+        return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(session_id)}{qs}")
+
+    def federated_query(self, sql: str, *, max_bytes_billed: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"sql": sql}
+        if max_bytes_billed is not None:
+            body["max_bytes_billed"] = max_bytes_billed
+        return self._request("POST", "/v1/federated/query", body)
+
+    def finops_report(self, *, group_by: str = "tenant") -> dict[str, Any]:
+        return self._request("GET", f"/v1/finops/attribution?group_by={urllib.parse.quote(group_by)}")
+
+    def recommend_indexes(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/advisors/indexes")
+
+    def dispatch_job(self, path: str, payload: dict[str, Any], *, workflow_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"path": path, "payload": payload}
+        if workflow_id:
+            body["workflow_id"] = workflow_id
+        return self._request("POST", "/v1/jobs/dispatch", body)
+
+    def anonymize_sandbox(self, sandbox_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id)}/anonymize", {})
+
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
 

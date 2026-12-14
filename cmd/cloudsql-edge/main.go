@@ -17,6 +17,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/gcp"
 	"github.com/aBITnav/cloudsql-edge/internal/httpapi"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/pgwire"
@@ -66,6 +67,10 @@ func run(args []string) error {
 		return runGate(args[1:])
 	case "eval":
 		return runEval(args[1:])
+	case "migrate":
+		return runMigrate(args[1:])
+	case "seed":
+		return runSeed(args[1:])
 	case "validate-config":
 		return runValidateConfig(args[1:])
 	case "version", "--version", "-v":
@@ -169,6 +174,29 @@ func runServe(args []string) error {
 	engine, _ := router.Resolve("default")
 
 	apiServer := httpapi.NewServerWithRouter(cfg, router, authenticator, logger)
+
+	// Optional zero-downtime Google Secret Manager dual-key rotation watcher
+	var secretWatcher *gcp.SecretManagerWatcher
+	if cfg.Auth.SecretRotation.Enabled {
+		secretWatcher = gcp.NewSecretManagerWatcher(cfg.Auth.SecretRotation, authenticator, os.Getenv("CLOUDSQL_EDGE_GCP_TOKEN"), nil)
+		secretWatcher.Start()
+		defer secretWatcher.Stop()
+	}
+
+	// Zero-downtime SIGHUP config signing-key hot-reload
+	if *cfgPath != "" {
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		go func() {
+			for range hupCh {
+				if reloaded, rErr := config.Load(*cfgPath); rErr == nil && len(reloaded.Auth.SigningKeys) > 0 {
+					if swapErr := authenticator.SwapSigningKeys(reloaded.Auth.SigningKeys); swapErr == nil {
+						logger.Info("hot-reloaded signing keys via SIGHUP", "keys", len(reloaded.Auth.SigningKeys))
+					}
+				}
+			}
+		}()
+	}
 
 	// Optional governed PostgreSQL v3 wire listener (--pg-wire-listen / pgwire.enabled)
 	pgWireCtx, cancelPGWire := context.WithCancel(rootCtx)
@@ -389,6 +417,8 @@ Usage:
   cloudsql-edge init --client <antigravity|cursor|claude|gemini-cli> --url <gateway-url> [--secret <32+ chars>] [--out-dir .]
   cloudsql-edge gate --files <glob> [--dialect postgres|mysql|sqlserver] [--baseline plans.json] [--fail-on error|warn] [--markdown]
   cloudsql-edge eval --suite <evals.yaml> [--config <yaml>] [--json|--markdown]
+  cloudsql-edge migrate --files <glob> [--verify-backup] [--take-backup] [--lock-timeout 3s] [--dry-run]
+  cloudsql-edge seed [--engine mock] [--rows 10] [--seed 42] [--out seed.sql]
   cloudsql-edge validate-config --config <path>
   cloudsql-edge version
 `)

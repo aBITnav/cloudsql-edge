@@ -26,6 +26,7 @@ type LagReporter interface {
 type Router struct {
 	mu              sync.RWMutex
 	engines         map[string]Engine
+	replicaPools    map[string]*ReplicaPool
 	maxReplicaLagMS int64
 	ryowWindow      time.Duration
 	writeSeq        atomic.Int64
@@ -44,10 +45,63 @@ func NewRouter(defaultEngine Engine, maxReplicaLagMS int64, ryowWindow time.Dura
 	}
 	return &Router{
 		engines:         map[string]Engine{"default": defaultEngine},
+		replicaPools:    make(map[string]*ReplicaPool),
 		maxReplicaLagMS: maxReplicaLagMS,
 		ryowWindow:      ryowWindow,
 		lastWriteByKey:  make(map[string]writeStamp),
 	}
+}
+
+// RegisterReplica adds a read replica Engine into the lag-weighted ReplicaPool for dbName.
+func (r *Router) RegisterReplica(dbName, replicaName string, eng Engine) {
+	if dbName == "" {
+		dbName = "default"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pool := r.replicaPools[dbName]
+	if pool == nil {
+		pool = NewReplicaPool()
+		r.replicaPools[dbName] = pool
+	}
+	pool.Add(replicaName, eng)
+}
+
+// SelectReplicaPool picks the healthiest, lowest-lag replica node for dbName while enforcing RYOW stickiness.
+func (r *Router) SelectReplicaPool(ctx context.Context, dbName, principalKey, bookmark string) (*ReplicaNode, string) {
+	if dbName == "" {
+		dbName = "default"
+	}
+	now := time.Now().UTC()
+	if ts, ok := parseBookmarkTime(bookmark); ok && now.Sub(ts) < r.ryowWindow {
+		return nil, "ryow_bookmark"
+	}
+	key := dbName + "|" + principalKey
+	r.mu.RLock()
+	stamp, exists := r.lastWriteByKey[key]
+	pool := r.replicaPools[dbName]
+	r.mu.RUnlock()
+	if exists && now.Sub(stamp.at) < r.ryowWindow {
+		return nil, "ryow_recent_write"
+	}
+	if pool == nil || pool.Len() == 0 {
+		return nil, "no_replica_pool"
+	}
+	return pool.Select(ctx, r.maxReplicaLagMS)
+}
+
+// ReplicaPoolStatus returns per-database replica pool telemetry.
+func (r *Router) ReplicaPoolStatus(dbName string) []ReplicaPoolStatus {
+	if dbName == "" {
+		dbName = "default"
+	}
+	r.mu.RLock()
+	pool := r.replicaPools[dbName]
+	r.mu.RUnlock()
+	if pool == nil {
+		return nil
+	}
+	return pool.Status()
 }
 
 // Register adds a named database Engine (e.g., "analytics", "billing_mysql").
@@ -142,6 +196,11 @@ func (r *Router) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	for _, pool := range r.replicaPools {
+		if err := pool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -167,6 +226,37 @@ func OpenAll(ctx context.Context, cfg config.Config) (*Router, error) {
 		return nil, err
 	}
 	router := NewRouter(primary, cfg.Database.MaxReplicaLagMS, cfg.Database.RYOWWindow)
+	for i, repInst := range cfg.Database.ReadReplicaInstances {
+		if strings.TrimSpace(repInst) == "" {
+			continue
+		}
+		repCfg := cfg.Database
+		repCfg.Instance = repInst
+		repCfg.ReadReplicaInstance = ""
+		repCfg.ReadReplicaInstances = nil
+		repEng, rErr := Open(ctx, repCfg)
+		if rErr != nil {
+			_ = router.Close()
+			return nil, fmt.Errorf("open read replica %q: %w", repInst, rErr)
+		}
+		router.RegisterReplica("default", fmt.Sprintf("replica-%d:%s", i+1, repInst), repEng)
+	}
+	for i, repDSN := range cfg.Database.ReadReplicaDSNs {
+		if strings.TrimSpace(repDSN) == "" {
+			continue
+		}
+		repCfg := cfg.Database
+		repCfg.DirectDSN = repDSN
+		repCfg.Instance = ""
+		repCfg.ReadReplicaDSN = ""
+		repCfg.ReadReplicaDSNs = nil
+		repEng, rErr := Open(ctx, repCfg)
+		if rErr != nil {
+			_ = router.Close()
+			return nil, fmt.Errorf("open read replica DSN #%d: %w", i+1, rErr)
+		}
+		router.RegisterReplica("default", fmt.Sprintf("replica-dsn-%d", i+1), repEng)
+	}
 	for name, dbCfg := range cfg.Databases {
 		if name == "" || name == "default" {
 			continue

@@ -1,16 +1,23 @@
 package guardrails
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 )
+
+// TextDeidentifier is an optional external de-identification backend (e.g. Google Cloud DLP).
+type TextDeidentifier interface {
+	DeidentifyText(ctx context.Context, text string) (string, error)
+}
 
 var (
 	reSSN        = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
@@ -33,6 +40,12 @@ type Redactor struct {
 	cfg      config.PIIConfig
 	colRules map[string][]compiledColRule // lowercase column name -> ordered conditional policies
 	salt     []byte
+	dlp      TextDeidentifier
+}
+
+// SetDeidentifier attaches an optional external de-identification backend (e.g. Google Cloud DLP).
+func (r *Redactor) SetDeidentifier(d TextDeidentifier) {
+	r.dlp = d
 }
 
 // NewRedactor creates a Redactor from config.
@@ -146,6 +159,13 @@ func (r *Redactor) redactValue(colName, action string, val any) (any, bool) {
 	if r.cfg.ScrubPatterns {
 		if s, ok := val.(string); ok {
 			scrubbed := scrubPIIPatterns(s)
+			if r.dlp != nil {
+				dlpCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				if dlpOut, err := r.dlp.DeidentifyText(dlpCtx, scrubbed); err == nil && dlpOut != "" {
+					scrubbed = dlpOut
+				}
+				cancel()
+			}
 			if scrubbed != s {
 				return scrubbed, true
 			}
