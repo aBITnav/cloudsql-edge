@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/approvals"
+	"github.com/aBITnav/cloudsql-edge/internal/audit"
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
@@ -32,6 +33,7 @@ type Server struct {
 	schemaIdx  *schema.Index
 	redactor   *guardrails.Redactor
 	approvals  *approvals.Store
+	auditLog   *audit.Logger
 	metrics    *observability.Registry
 	custom     map[string]config.MCPToolSpec
 	vecCols    map[string]config.VectorCollectionConfig
@@ -44,6 +46,7 @@ func NewServer(
 	schemaIdx *schema.Index,
 	redactor *guardrails.Redactor,
 	approvalStore *approvals.Store,
+	auditLog *audit.Logger,
 	metrics *observability.Registry,
 ) *Server {
 	mcpCfg := cfg.MCP
@@ -73,6 +76,7 @@ func NewServer(
 		schemaIdx:  schemaIdx,
 		redactor:   redactor,
 		approvals:  approvalStore,
+		auditLog:   auditLog,
 		metrics:    metrics,
 		custom:     custom,
 		vecCols:    vecCols,
@@ -351,8 +355,22 @@ func (s *Server) listTools() []toolDefinition {
 		)
 	}
 	if s.cfg.EnableExplainTool {
-		tools = append(tools, toolDefinition{
-			Name:        "cloudsql_explain_query",
+		tools = append(tools,
+			toolDefinition{
+				Name:        "cloudsql_lint_sql",
+				Description: "Static SQL safety & performance linter (checks unfiltered UPDATE/DELETE, SELECT *, leading-wildcard LIKE, missing LIMIT, and dialect placeholder mismatches) with zero DB load.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"sql": map[string]any{"type": "string", "description": "SQL statement to lint"},
+					},
+					"required":             []string{"sql"},
+					"additionalProperties": false,
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
+			},
+			toolDefinition{
+				Name:        "cloudsql_explain_query",
 			Description: "Inspect the query execution plan (EXPLAIN without ANALYZE) for a read-only SQL query safely without executing writes.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -364,7 +382,8 @@ func (s *Server) listTools() []toolDefinition {
 				"additionalProperties": false,
 			},
 			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
-		})
+		},
+		)
 	}
 	if s.cfg.EnableReadOnlySQL {
 		tools = append(tools, toolDefinition{
@@ -381,7 +400,8 @@ func (s *Server) listTools() []toolDefinition {
 				"additionalProperties": false,
 			},
 			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
-		})
+		},
+		)
 	}
 	if s.cfg.EnableDryRunTool {
 		tools = append(tools, toolDefinition{
@@ -397,7 +417,8 @@ func (s *Server) listTools() []toolDefinition {
 				"additionalProperties": false,
 			},
 			Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
-		})
+		},
+		)
 	}
 	if s.cfg.EnableAdvisorTools {
 		tools = append(tools,
@@ -419,6 +440,19 @@ func (s *Server) listTools() []toolDefinition {
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"properties":           map[string]any{},
+					"additionalProperties": false,
+				},
+				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
+			},
+			toolDefinition{
+				Name:        "cloudsql_audit_log",
+				Description: "Inspect recent secret-free query/MCP/guardrail audit events and normalized SQL fingerprint telemetry.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"limit":  map[string]any{"type": "integer", "description": "Max audit events to return (default: 20)"},
+						"status": map[string]any{"type": "string", "enum": []string{"ok", "blocked", "error"}},
+					},
 					"additionalProperties": false,
 				},
 				Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true},
@@ -560,6 +594,25 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 			return errToolResult("TABLE_NOT_FOUND", err.Error(), "Verify table and schema names using cloudsql_search_schema.")
 		}
 		return okToolResult(map[string]any{"schema": schemaName, "table": table, "columns": cols}, false)
+
+	case "cloudsql_lint_sql":
+		rawSQL, _ := p.Arguments["sql"].(string)
+		report := guardrails.LintSQL(rawSQL, s.engine.Dialect())
+		return okToolResult(report, false)
+
+	case "cloudsql_audit_log":
+		if s.auditLog == nil {
+			return okToolResult(map[string]any{"events": []any{}, "fingerprints": []any{}}, false)
+		}
+		limit := intArg(p.Arguments["limit"])
+		if limit <= 0 {
+			limit = 20
+		}
+		status, _ := p.Arguments["status"].(string)
+		return okToolResult(map[string]any{
+			"events":       s.auditLog.Query(audit.Filter{Status: status, Limit: limit}),
+			"fingerprints": s.auditLog.TopFingerprints(10),
+		}, false)
 
 	case "cloudsql_explain_query":
 		if !s.cfg.EnableExplainTool {
@@ -765,17 +818,21 @@ func (s *Server) callTool(ctx context.Context, principal auth.Principal, p toolC
 		if n := s.redactor.RedactResult(preview, true); n > 0 {
 			s.metrics.ObservePIIRedacted(n)
 		}
-		prop, err := s.approvals.Propose(principal.Subject, spec.Name, spec.SQL, bindParams, sessionVars, preview)
+		prop, err := s.approvals.Propose(qCtx, principal.Subject, spec.Name, spec.SQL, bindParams, sessionVars, preview)
 		if err != nil {
 			return errToolResult("APPROVAL_ERROR", err.Error(), "Verify approvals.enabled=true and pending approval capacity.")
 		}
-		return okToolResult(map[string]any{
+		respPayload := map[string]any{
 			"status":          "pending_approval",
 			"approval_id":     prop.ID,
 			"expires_at":      prop.ExpiresAt.Format(time.RFC3339),
 			"dry_run_preview": preview,
 			"hint":            fmt.Sprintf("Mutation was dry-run and rolled back. Ask an operator to approve via POST /v1/approvals/%s/approve.", prop.ID),
-		}, false)
+		}
+		if prop.ApprovalToken != "" {
+			respPayload["approval_token"] = prop.ApprovalToken
+		}
+		return okToolResult(respPayload, false)
 	}
 
 	readOnly := spec.ReadOnly || s.guardrails.ReadOnlyGlobal || principal.ReadOnly

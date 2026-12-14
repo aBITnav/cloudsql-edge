@@ -217,13 +217,27 @@ func TestF2_DryRunAndTwoPhaseApprovalWorkflow(t *testing.T) {
 		t.Fatalf("expected pending_approval, got %+v", sc)
 	}
 	approvalID := sc["approval_id"].(string)
+	approvalToken, _ := sc["approval_token"].(string)
+	if !strings.HasPrefix(approvalToken, "cse_apr_v1.") {
+		t.Fatalf("expected signed approval_token in pending_approval response, got %+v", sc)
+	}
 
-	// Operator lists approvals and approves it.
+	// Operator lists approvals.
 	rec, list := h.doJSON(t, http.MethodGet, "/v1/approvals?status=pending", acmeTok, nil)
 	if rec.Code != http.StatusOK || int(list["count"].(float64)) != 1 {
 		t.Fatalf("expected 1 pending approval, got %d %+v", rec.Code, list)
 	}
-	rec, approved := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, nil)
+	// Passing a tampered approval_token must be rejected with 403 INVALID_APPROVAL_TOKEN.
+	rec, badTok := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, map[string]any{
+		"approval_token": approvalToken + "tampered",
+	})
+	if rec.Code != http.StatusForbidden || badTok["error"].(map[string]any)["code"] != "INVALID_APPROVAL_TOKEN" {
+		t.Fatalf("expected 403 INVALID_APPROVAL_TOKEN for tampered token, got %d %+v", rec.Code, badTok)
+	}
+	// Passing the authentic signed approval_token succeeds and executes the mutation once.
+	rec, approved := h.doJSON(t, http.MethodPost, "/v1/approvals/"+approvalID+"/approve", acmeTok, map[string]any{
+		"approval_token": approvalToken,
+	})
 	if rec.Code != http.StatusOK || approved["status"] != "approved" {
 		t.Fatalf("expected approval execution success, got %d %+v", rec.Code, approved)
 	}
@@ -319,5 +333,62 @@ func TestF4_CostGate_F5_SchemaSearch_F6_VectorRAG_F7_Advisors_F8_Cache_F9_Studio
 	recStudio, html := h.doRequest(t, http.MethodGet, "/studio", "", nil)
 	if recStudio.Code != http.StatusOK || !strings.Contains(string(html), "cloudsql-edge Local Dev Studio") {
 		t.Fatalf("unexpected /studio response: %d", recStudio.Code)
+	}
+}
+
+func TestF11_NDJSONStream_F12_Audit_F13_Telemetry_F14_Linter_F15_Capabilities(t *testing.T) {
+	h, acmeTok, _, _ := newAgenticTestHarness(t)
+
+	// F14: Unfiltered DELETE without WHERE is blocked (403 UNFILTERED_WRITE_BLOCKED)
+	rec, blk := h.doJSON(t, http.MethodPost, "/v1/query", acmeTok, map[string]any{
+		"sql": "DELETE FROM users",
+	})
+	if rec.Code != http.StatusForbidden || blk["error"].(map[string]any)["code"] != "UNFILTERED_WRITE_BLOCKED" {
+		t.Fatalf("expected 403 UNFILTERED_WRITE_BLOCKED, got %d %+v", rec.Code, blk)
+	}
+
+	// F14: Static SQL linter flags SELECT *, leading wildcard, and unfiltered DELETE
+	rec, lint := h.doJSON(t, http.MethodPost, "/v1/sql/lint", acmeTok, map[string]any{
+		"sql": "DELETE FROM users",
+	})
+	if rec.Code != http.StatusOK || lint["valid"] != false {
+		t.Fatalf("expected linter valid=false for unfiltered DELETE, got %d %+v", rec.Code, lint)
+	}
+	rec, lintSel := h.doJSON(t, http.MethodPost, "/v1/sql/lint", acmeTok, map[string]any{
+		"sql": "SELECT * FROM users WHERE email ILIKE '%acme%'",
+	})
+	if rec.Code != http.StatusOK || len(lintSel["issues"].([]any)) < 2 {
+		t.Fatalf("expected linter warnings for SELECT * and leading wildcard, got %d %+v", rec.Code, lintSel)
+	}
+
+	// F11: Streaming NDJSON export (meta + 2 acme rows + done) with PII redaction
+	recStream, rawStream := h.doRequest(t, http.MethodPost, "/v1/query/stream", acmeTok, map[string]any{
+		"sql": "SELECT id, email, ssn FROM users",
+	})
+	if recStream.Code != http.StatusOK || !strings.Contains(recStream.Header().Get("Content-Type"), "application/x-ndjson") {
+		t.Fatalf("unexpected NDJSON stream response: %d %q", recStream.Code, recStream.Header().Get("Content-Type"))
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawStream)), "\n")
+	if len(lines) != 4 || !strings.Contains(lines[0], `"type":"meta"`) || !strings.Contains(lines[3], `"type":"done"`) {
+		t.Fatalf("expected 4 NDJSON lines (meta + 2 rows + done), got %d:\n%s", len(lines), string(rawStream))
+	}
+	if !strings.Contains(string(rawStream), "[REDACTED]") {
+		t.Fatalf("expected SSN redacted in NDJSON stream:\n%s", string(rawStream))
+	}
+
+	// F12 & F13: Audit log & normalized SQL fingerprint telemetry recorded both blocked & streamed queries
+	recAud, aud := h.doJSON(t, http.MethodGet, "/v1/audit?limit=10", acmeTok, nil)
+	if recAud.Code != http.StatusOK || int(aud["count"].(float64)) < 2 {
+		t.Fatalf("expected >=2 audit events, got %d %+v", recAud.Code, aud)
+	}
+	recStats, stats := h.doJSON(t, http.MethodGet, "/v1/stats/queries", acmeTok, nil)
+	if recStats.Code != http.StatusOK || len(stats["fingerprints"].([]any)) == 0 || len(stats["tenants"].([]any)) == 0 {
+		t.Fatalf("expected fingerprint and tenant telemetry, got %d %+v", recStats.Code, stats)
+	}
+
+	// F15: Capabilities negotiation endpoint
+	recCap, caps := h.doJSON(t, http.MethodGet, "/v1/capabilities", acmeTok, nil)
+	if recCap.Code != http.StatusOK || caps["ndjson_streaming"] != true || caps["sql_linter"] != true {
+		t.Fatalf("unexpected /v1/capabilities: %d %+v", recCap.Code, caps)
 	}
 }

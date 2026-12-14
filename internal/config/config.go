@@ -50,8 +50,16 @@ type Config struct {
 	Approvals   ApprovalsConfig `yaml:"approvals"`
 	Cache       CacheConfig     `yaml:"cache"`
 	Vector      VectorConfig    `yaml:"vector"`
+	Audit       AuditConfig     `yaml:"audit"`
 	MCP         MCPConfig       `yaml:"mcp"`
 	Logging     LoggingConfig   `yaml:"logging"`
+}
+
+// AuditConfig configures the immutable query audit ring buffer and optional JSONL SIEM sink.
+type AuditConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	MaxEvents int    `yaml:"max_events"`
+	SinkPath  string `yaml:"sink_path"` // optional JSONL file path for SIEM / Cloud Logging
 }
 
 // ServerConfig controls HTTP listener, timeouts, CORS, studio, and body limits.
@@ -178,9 +186,10 @@ type GuardrailCfg struct {
 	ReadOnlyGlobal      bool           `yaml:"read_only_global"`
 	AllowMultiStatement bool           `yaml:"allow_multi_statement"`
 	RateLimitRPS        float64        `yaml:"rate_limit_rps"`
-	RateLimitBurst      int            `yaml:"rate_limit_burst"`
-	BlockDDL            bool           `yaml:"block_ddl"`
-	CostGate            CostGateConfig `yaml:"cost_gate"`
+	RateLimitBurst        int            `yaml:"rate_limit_burst"`
+	BlockDDL              bool           `yaml:"block_ddl"`
+	BlockUnfilteredWrites bool           `yaml:"block_unfiltered_writes"` // Reject UPDATE/DELETE missing WHERE clause
+	CostGate              CostGateConfig `yaml:"cost_gate"`
 	PII                 PIIConfig      `yaml:"pii"`
 }
 
@@ -201,10 +210,14 @@ type WSConfig struct {
 
 // ApprovalsConfig configures 2-phase human-in-the-loop approvals for agent mutations.
 type ApprovalsConfig struct {
-	Enabled    bool          `yaml:"enabled"`
-	TTL        time.Duration `yaml:"ttl"`
-	MaxPending int           `yaml:"max_pending"`
-	WebhookURL string        `yaml:"webhook_url"`
+	Enabled            bool          `yaml:"enabled"`
+	Backend            string        `yaml:"backend"`              // "memory" (default for mock/dev) | "database" (multi-replica Cloud SQL)
+	TableName          string        `yaml:"table_name"`           // default: "_cloudsql_edge_approvals"
+	RequireSignedToken bool          `yaml:"require_signed_token"` // verify HMAC-SHA256 approval_token on approve
+	SigningSecret      string        `yaml:"signing_secret"`       // optional override; defaults to first auth.signing_keys secret
+	TTL                time.Duration `yaml:"ttl"`
+	MaxPending         int           `yaml:"max_pending"`
+	WebhookURL         string        `yaml:"webhook_url"`
 }
 
 // CacheConfig configures the regional SWR read-through query cache with singleflight coalescing.
@@ -324,8 +337,9 @@ func Default() Config {
 			ReadOnlyGlobal:      false,
 			AllowMultiStatement: false,
 			RateLimitRPS:        100,
-			RateLimitBurst:      200,
-			BlockDDL:            true,
+			RateLimitBurst:        200,
+			BlockDDL:              true,
+			BlockUnfilteredWrites: true,
 			CostGate: CostGateConfig{
 				Enabled:               false,
 				ApplyToMCP:            true,
@@ -354,9 +368,12 @@ func Default() Config {
 			IdleTimeout: 5 * time.Minute,
 		},
 		Approvals: ApprovalsConfig{
-			Enabled:    true,
-			TTL:        15 * time.Minute,
-			MaxPending: 256,
+			Enabled:            true,
+			Backend:            "memory",
+			TableName:          "_cloudsql_edge_approvals",
+			RequireSignedToken: false,
+			TTL:                15 * time.Minute,
+			MaxPending:         256,
 		},
 		Cache: CacheConfig{
 			Enabled:    true,
@@ -368,6 +385,10 @@ func Default() Config {
 			Enabled:     true,
 			DefaultTopK: 10,
 			MaxTopK:     100,
+		},
+		Audit: AuditConfig{
+			Enabled:   true,
+			MaxEvents: 2000,
 		},
 		MCP: MCPConfig{
 			Enabled:            true,
@@ -650,6 +671,16 @@ func (c Config) Validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("guardrails.pii.columns[%d].action must be deny, mask, or hash (got %q)", i, col.Action))
 		}
+	}
+
+	// Approvals validation
+	switch strings.ToLower(strings.TrimSpace(c.Approvals.Backend)) {
+	case "", "memory", "database":
+	default:
+		errs = append(errs, fmt.Errorf("approvals.backend must be memory or database (got %q)", c.Approvals.Backend))
+	}
+	if c.Approvals.TableName != "" && !isSafeSQLIdentifier(c.Approvals.TableName) {
+		errs = append(errs, fmt.Errorf("approvals.table_name %q is not a valid SQL identifier", c.Approvals.TableName))
 	}
 
 	// Vector collections validation

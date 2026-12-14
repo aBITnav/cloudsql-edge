@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/approvals"
+	"github.com/aBITnav/cloudsql-edge/internal/audit"
 	"github.com/aBITnav/cloudsql-edge/internal/auth"
 	"github.com/aBITnav/cloudsql-edge/internal/cache"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
@@ -44,6 +45,7 @@ type Server struct {
 	redactor  *guardrails.Redactor
 	approvals *approvals.Store
 	swrCache  *cache.SWRCache
+	auditLog  *audit.Logger
 	vecCols   map[string]config.VectorCollectionConfig
 	metrics   *observability.Registry
 	limiter   *PrincipalRateLimiter
@@ -66,9 +68,14 @@ func NewServer(
 	wsTun := ws.NewTunnel(cfg.WebSocket, engine, logger)
 	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
 	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
-	approvalStore := approvals.NewStore(cfg.Approvals)
+	approvalSecret := cfg.Approvals.SigningSecret
+	if approvalSecret == "" && len(cfg.Auth.SigningKeys) > 0 {
+		approvalSecret = cfg.Auth.SigningKeys[0].Secret
+	}
+	approvalStore := approvals.NewStore(cfg.Approvals, engine, approvalSecret)
 	swrCache := cache.NewSWRCache(cfg.Cache)
-	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, metrics)
+	auditLogger := audit.NewLogger(cfg.Audit.MaxEvents, cfg.Audit.SinkPath)
+	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
@@ -87,6 +94,7 @@ func NewServer(
 		redactor:  redactor,
 		approvals: approvalStore,
 		swrCache:  swrCache,
+		auditLog:  auditLogger,
 		vecCols:   vecCols,
 		metrics:   metrics,
 		limiter:   limiter,
@@ -124,7 +132,12 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated Data API routes
 	s.mux.Handle("POST /v1/query", s.requireAuth(auth.ScopeQueryRead, s.handleQuery))
+	s.mux.Handle("POST /v1/query/stream", s.requireAuth(auth.ScopeQueryRead, s.handleQueryStream))
+	s.mux.Handle("POST /v1/sql/lint", s.requireAuth(auth.ScopeQueryRead, s.handleSQLLint))
 	s.mux.Handle("POST /v1/batch", s.requireAuth(auth.ScopeQueryRead, s.handleBatch))
+	s.mux.Handle("GET /v1/capabilities", s.requireAuth(auth.ScopeQueryRead, s.handleCapabilities))
+	s.mux.Handle("GET /v1/audit", s.requireAuth(auth.ScopeQueryRead, s.handleAuditLog))
+	s.mux.Handle("GET /v1/stats/queries", s.requireAuth(auth.ScopeQueryRead, s.handleQueryStats))
 
 	s.mux.Handle("POST /v1/tx/begin", s.requireAuth(auth.ScopeTx, s.handleTxBegin))
 	s.mux.Handle("POST /v1/tx/{id}/query", s.requireAuth(auth.ScopeTx, s.handleTxQuery))
@@ -217,6 +230,10 @@ type cacheInvalidateDTO struct {
 	Tags []string `json:"tags"`
 }
 
+type approveApprovalDTO struct {
+	ApprovalToken string `json:"approval_token,omitempty"`
+}
+
 type rejectApprovalDTO struct {
 	Reason string `json:"reason,omitempty"`
 }
@@ -259,15 +276,16 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		"pool":              s.engine.Stats(),
 		"active_txs":        s.txMgr.ActiveCount(),
 		"active_ws":         s.wsTun.ActiveCount(),
-		"pending_approvals": s.approvals.PendingCount(),
-		"cache_entries":     s.swrCache.Size(),
+		"pending_approvals":  s.approvals.PendingCount(ctx),
+		"approvals_backend":  s.approvals.BackendName(),
+		"cache_entries":      s.swrCache.Size(),
 	})
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount(), s.approvals.PendingCount(), s.swrCache.Size())
+	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount(), s.approvals.PendingCount(r.Context()), s.swrCache.Size())
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
@@ -321,6 +339,12 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.cfg.Guardrails.BlockUnfilteredWrites && !req.DryRun && guardrails.HasUnfilteredWrite(req.SQL) {
+		s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", "UNFILTERED_WRITE_BLOCKED", 0, 0, 0, 0, false, "")
+		s.writeError(w, r, http.StatusForbidden, "UNFILTERED_WRITE_BLOCKED", "UPDATE or DELETE without a WHERE clause is blocked by gateway policy", "Add an explicit WHERE filter (e.g. WHERE id = $1) and preview with dry_run=true first.", false, "")
+		return
+	}
+
 	if !req.DryRun && analysis.Kind != guardrails.KindRead && analysis.Kind != guardrails.KindExplain {
 		if !principal.HasScope(auth.ScopeQueryWrite) {
 			s.writeError(w, r, http.StatusForbidden, "INSUFFICIENT_SCOPE", "mutating SQL requires 'query:write' scope", "Mint a token with scopes=['query:read','query:write'], or pass dry_run=true to preview safely.", false, "")
@@ -349,13 +373,16 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 			SessionVars: sessionVars,
 		})
 		if err != nil {
+			s.recordAudit(r, principal, "http", "dry_run", req.SQL, "primary", "error", "DRY_RUN_FAILED", 0, 0, 0, 0, true, "")
 			s.writeDBError(w, r, err)
 			return
 		}
 		s.metrics.ObserveDryRun()
-		if n := s.redactor.RedactResult(res, false); n > 0 {
-			s.metrics.ObservePIIRedacted(n)
+		redacted := s.redactor.RedactResult(res, false)
+		if redacted > 0 {
+			s.metrics.ObservePIIRedacted(redacted)
 		}
+		s.recordAudit(r, principal, "http", "dry_run", req.SQL, string(res.Target), "ok", "", res.DurationMS, res.RowCount, res.RowsAffected, redacted, true, "")
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
@@ -364,6 +391,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if analysis.Kind == guardrails.KindRead {
 		if _, costErr := guardrails.CheckQueryCost(qCtx, s.engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false); costErr != nil {
 			s.metrics.ObserveCostGateBlocked()
+			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", costErr.Code, 0, 0, 0, 0, false, "")
 			s.writeError(w, r, http.StatusUnprocessableEntity, costErr.Code, costErr.Message, costErr.Hint, false, "")
 			return
 		}
@@ -386,6 +414,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// F8: Regional SWR Read-Through Cache with Singleflight Coalescing (strictly tenant-scoped!)
 	var res *db.QueryResult
+	var cacheStatusStr string
 	if req.Cache != nil && analysis.CanRouteToReplica() && s.cfg.Cache.Enabled {
 		tenantScope := tenantCacheScope(principal, sessionVars)
 		cacheKey := cache.BuildKey(tenantScope, string(s.engine.Dialect()), req.SQL, req.Params, rowFormat, maxRows)
@@ -398,14 +427,16 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		res, cacheStatus, err = s.swrCache.GetOrLoad(qCtx, cacheKey, entryOpts, func(loadCtx context.Context) (*db.QueryResult, error) {
 			return s.engine.Query(loadCtx, req.SQL, req.Params, queryOpts)
 		})
-		s.metrics.ObserveCache(string(cacheStatus))
-		w.Header().Set("X-CloudSQL-Cache", string(cacheStatus))
+		cacheStatusStr = string(cacheStatus)
+		s.metrics.ObserveCache(cacheStatusStr)
+		w.Header().Set("X-CloudSQL-Cache", cacheStatusStr)
 	} else {
 		res, err = s.engine.Query(qCtx, req.SQL, req.Params, queryOpts)
 	}
 
 	if err != nil {
 		s.metrics.ObserveQuery(target, false, 0)
+		s.recordAudit(r, principal, "http", "query", req.SQL, string(target), "error", "QUERY_FAILED", 0, 0, 0, 0, false, cacheStatusStr)
 		s.writeDBError(w, r, err)
 		return
 	}
@@ -415,11 +446,193 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		s.swrCache.InvalidateTags(req.InvalidateTags)
 	}
 
-	if n := s.redactor.RedactResult(res, false); n > 0 {
-		s.metrics.ObservePIIRedacted(n)
+	redacted := s.redactor.RedactResult(res, false)
+	if redacted > 0 {
+		s.metrics.ObservePIIRedacted(redacted)
 	}
 	s.metrics.ObserveQuery(res.Target, true, res.RowCount)
+	s.recordAudit(r, principal, "http", "query", req.SQL, string(res.Target), "ok", "", res.DurationMS, res.RowCount, res.RowsAffected, redacted, false, cacheStatusStr)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleQueryStream (F11) streams parameterized read queries as newline-delimited JSON (application/x-ndjson).
+func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
+	principal, _ := auth.PrincipalFromContext(r.Context())
+	var req queryRequest
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Send JSON with a read-only 'sql' string and optional 'params'.", false, "")
+		return
+	}
+	sessionVars, rlsErr := principal.ResolveRLSSessionVars(s.cfg.Database.RLS)
+	if rlsErr != nil {
+		s.writeError(w, r, http.StatusForbidden, "RLS_CLAIM_MISSING", rlsErr.Error(), "Authenticate with required RLS claims.", false, "")
+		return
+	}
+	analysis, pErr := guardrails.Validate(req.SQL, guardrails.Options{
+		ReadOnly:           true,
+		BlockDDL:           true,
+		AllowTxControl:     false,
+		RequireExplainSafe: true,
+	})
+	if pErr != nil {
+		s.writeError(w, r, http.StatusForbidden, pErr.Code, pErr.Message, pErr.Hint, false, "")
+		return
+	}
+
+	qCtx, cancel := context.WithTimeout(r.Context(), s.effectiveTimeout(principal, req.TimeoutMS))
+	defer cancel()
+	if _, costErr := guardrails.CheckQueryCost(qCtx, s.engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false); costErr != nil {
+		s.metrics.ObserveCostGateBlocked()
+		s.recordAudit(r, principal, "stream", "query_stream", req.SQL, "", "blocked", costErr.Code, 0, 0, 0, 0, false, "")
+		s.writeError(w, r, http.StatusUnprocessableEntity, costErr.Code, costErr.Message, costErr.Hint, false, "")
+		return
+	}
+
+	target := db.TargetPrimary
+	if s.engine.HasReadReplica() && s.cfg.Database.AutoReadSplit && analysis.CanRouteToReplica() {
+		target = db.TargetReplica
+	}
+	res, err := s.engine.Query(qCtx, req.SQL, req.Params, db.QueryOptions{
+		MaxRows:     s.effectiveMaxRows(principal, req.MaxRows),
+		RowFormat:   db.RowFormatObject,
+		Target:      target,
+		ReadOnlyTx:  true,
+		SessionVars: sessionVars,
+	})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	redacted := s.redactor.RedactResult(res, false)
+	if redacted > 0 {
+		s.metrics.ObservePIIRedacted(redacted)
+	}
+	s.metrics.ObserveQuery(res.Target, true, res.RowCount)
+	s.recordAudit(r, principal, "stream", "query_stream", req.SQL, string(res.Target), "ok", "", res.DurationMS, res.RowCount, 0, redacted, false, "")
+
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	enc := json.NewEncoder(w)
+	flusher, canFlush := w.(http.Flusher)
+
+	_ = enc.Encode(map[string]any{"type": "meta", "columns": res.Columns, "target": res.Target})
+	if canFlush {
+		flusher.Flush()
+	}
+	for _, row := range res.Rows {
+		_ = enc.Encode(map[string]any{"type": "row", "data": row})
+		if canFlush {
+			flusher.Flush()
+		}
+	}
+	_ = enc.Encode(map[string]any{
+		"type":        "done",
+		"row_count":   res.RowCount,
+		"truncated":   res.Truncated,
+		"duration_ms": res.DurationMS,
+	})
+	if canFlush {
+		flusher.Flush()
+	}
+}
+
+// handleSQLLint (F14) runs static SQL safety & performance linting without touching Cloud SQL.
+func (s *Server) handleSQLLint(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SQL string `json:"sql"`
+	}
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Send { \"sql\": \"...\" }.", false, "")
+		return
+	}
+	report := guardrails.LintSQL(req.SQL, s.engine.Dialect())
+	writeJSON(w, http.StatusOK, report)
+}
+
+// handleAuditLog (F12) returns secret-free recent query, guardrail, and approval forensics.
+func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events := s.auditLog.Query(audit.Filter{
+		Principal: r.URL.Query().Get("principal"),
+		Tenant:    r.URL.Query().Get("tenant"),
+		Channel:   r.URL.Query().Get("channel"),
+		Status:    r.URL.Query().Get("status"),
+		Limit:     limit,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": events,
+		"count":  len(events),
+	})
+}
+
+// handleQueryStats (F13) exposes normalized SQL fingerprint telemetry & per-tenant attribution.
+func (s *Server) handleQueryStats(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"fingerprints": s.auditLog.TopFingerprints(limit),
+		"tenants":      s.auditLog.TenantBreakdown(),
+	})
+}
+
+// handleCapabilities (F15) lets SDKs and AI agents negotiate enabled gateway features cleanly.
+func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
+	vecNames := make([]string, 0, len(s.cfg.Vector.Collections))
+	for _, vc := range s.cfg.Vector.Collections {
+		vecNames = append(vecNames, vc.Name)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":           version.Version,
+		"dialect":           s.engine.Dialect(),
+		"has_read_replica":  s.engine.HasReadReplica(),
+		"rls_enabled":       s.cfg.Database.RLS.Enabled,
+		"cost_gate_enabled": s.cfg.Guardrails.CostGate.Enabled,
+		"pii_redaction":     s.cfg.Guardrails.PII.Enabled,
+		"xml_mcp_fencing":   s.cfg.Guardrails.PII.FenceMCPOutput,
+		"approvals_backend": s.approvals.BackendName(),
+		"swr_cache_enabled": s.cfg.Cache.Enabled,
+		"ndjson_streaming":  true,
+		"sql_linter":        true,
+		"audit_telemetry":   s.cfg.Audit.Enabled,
+		"vector_collections": vecNames,
+		"mcp_enabled":       s.cfg.MCP.Enabled,
+		"ws_tunnel_enabled": s.cfg.WebSocket.Enabled,
+		"tx_enabled":        s.cfg.Tx.Enabled,
+	})
+}
+
+func (s *Server) recordAudit(
+	r *http.Request,
+	p auth.Principal,
+	channel, action, rawSQL, target, status, errCode string,
+	durMS float64,
+	rowCount int,
+	rowsAffected int64,
+	piiRedacted int,
+	dryRun bool,
+	cacheStatus string,
+) {
+	if !s.cfg.Audit.Enabled || s.auditLog == nil {
+		return
+	}
+	tenant, _ := p.ClaimValue("tenant_id")
+	s.auditLog.Record(audit.Event{
+		RequestID:      requestIDFromContext(r.Context()),
+		Principal:      p.Subject,
+		Tenant:         tenant,
+		Channel:        channel,
+		Action:         action,
+		SQLFingerprint: audit.FingerprintSQL(rawSQL),
+		Target:         target,
+		Status:         status,
+		ErrorCode:      errCode,
+		DurationMS:     durMS,
+		RowCount:       rowCount,
+		RowsAffected:   rowsAffected,
+		PIIRedacted:    piiRedacted,
+		DryRun:         dryRun,
+		CacheStatus:    cacheStatus,
+	})
 }
 
 func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
@@ -841,8 +1054,15 @@ func (s *Server) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 	statusFilter := approvals.Status(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))))
-	list := s.approvals.List(statusFilter)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	list, err := s.approvals.List(ctx, statusFilter)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"backend":   s.approvals.BackendName(),
 		"approvals": list,
 		"count":     len(list),
 	})
@@ -851,11 +1071,20 @@ func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleApprovalApprove(w http.ResponseWriter, r *http.Request) {
 	principal, _ := auth.PrincipalFromContext(r.Context())
 	id := r.PathValue("id")
+	var req approveApprovalDTO
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := s.decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Optionally pass { \"approval_token\": \"cse_apr_v1...\" }.", false, "")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
 	defer cancel()
-	prop, err := s.approvals.Approve(ctx, id, principal.Subject, s.engine, s.cfg.Guardrails.DefaultMaxRows)
+	prop, err := s.approvals.Approve(ctx, id, principal.Subject, req.ApprovalToken, s.engine, s.cfg.Guardrails.DefaultMaxRows)
 	if err != nil {
 		switch {
+		case errors.Is(err, approvals.ErrInvalidApprovalToken):
+			s.writeError(w, r, http.StatusForbidden, "INVALID_APPROVAL_TOKEN", err.Error(), "Pass the exact unmodified approval_token returned when the proposal was created.", false, "")
 		case errors.Is(err, approvals.ErrApprovalNotFound):
 			s.writeError(w, r, http.StatusNotFound, "APPROVAL_NOT_FOUND", err.Error(), "List active proposals with GET /v1/approvals.", false, "")
 		case errors.Is(err, approvals.ErrApprovalResolved):
@@ -875,7 +1104,9 @@ func (s *Server) handleApprovalReject(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.ContentLength != 0 {
 		_ = s.decodeJSON(w, r, &req)
 	}
-	prop, err := s.approvals.Reject(id, principal.Subject, req.Reason)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	prop, err := s.approvals.Reject(ctx, id, principal.Subject, req.Reason)
 	if err != nil {
 		switch {
 		case errors.Is(err, approvals.ErrApprovalNotFound):

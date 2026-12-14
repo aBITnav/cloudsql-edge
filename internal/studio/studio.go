@@ -51,6 +51,8 @@ const studioHTML = `<!doctype html>
     <div class="row">
       <button onclick="runQuery(false)">Run Query</button>
       <button class="secondary" onclick="runQuery(true)">Dry-Run (Rollback Diff)</button>
+      <button class="secondary" onclick="lintSQL()">Lint SQL</button>
+      <button class="secondary" onclick="streamQuery()">NDJSON Stream</button>
       <button class="secondary" onclick="loadSchemaSearch()">Search Schema</button>
       <button class="secondary" onclick="loadAdvisors()">Health Advisors</button>
     </div>
@@ -58,14 +60,16 @@ const studioHTML = `<!doctype html>
   </section>
 
   <section class="card">
-    <label>MCP JSON-RPC 2.0 Playground (/mcp)</label>
+    <label>MCP JSON-RPC 2.0, Approvals & Live Forensics</label>
     <div class="row">
       <button onclick="mcpCall('tools/list', {})">tools/list</button>
       <button class="secondary" onclick="mcpCall('tools/call', { name: 'cloudsql_search_schema', arguments: { query: 'users orders', include_neighbors: true } })">search_schema</button>
       <button class="secondary" onclick="mcpCall('tools/call', { name: 'cloudsql_health_advisors', arguments: {} })">health_advisors</button>
       <button class="secondary" onclick="loadApprovals()">Pending Approvals</button>
+      <button class="secondary" onclick="loadAudit()">Audit Log</button>
+      <button class="secondary" onclick="loadStats()">Query Fingerprints</button>
     </div>
-    <pre id="mcpOut">// MCP & Approval outputs appear here</pre>
+    <pre id="mcpOut">// MCP, Approval & Audit outputs appear here</pre>
   </section>
 </main>
 <script>
@@ -89,6 +93,14 @@ const studioHTML = `<!doctype html>
       out.textContent = JSON.stringify(await res.json(), null, 2);
     } catch (e) { out.textContent = String(e); }
   }
+  async function lintSQL() {
+    const res = await fetch('/v1/sql/lint', { method: 'POST', headers: hdrs(), body: JSON.stringify({ sql: document.getElementById('sql').value }) });
+    document.getElementById('queryOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function streamQuery() {
+    const res = await fetch('/v1/query/stream', { method: 'POST', headers: hdrs(), body: JSON.stringify({ sql: document.getElementById('sql').value, params: JSON.parse(document.getElementById('params').value || '[]') }) });
+    document.getElementById('queryOut').textContent = await res.text();
+  }
   async function loadSchemaSearch() {
     const res = await fetch('/v1/schema/search?q=users&neighbors=true', { headers: hdrs() });
     document.getElementById('queryOut').textContent = JSON.stringify(await res.json(), null, 2);
@@ -106,6 +118,14 @@ const studioHTML = `<!doctype html>
   }
   async function loadApprovals() {
     const res = await fetch('/v1/approvals', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadAudit() {
+    const res = await fetch('/v1/audit?limit=25', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadStats() {
+    const res = await fetch('/v1/stats/queries', { headers: hdrs() });
     document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
   }
 </script>
