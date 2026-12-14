@@ -174,6 +174,23 @@ class CloudSQLEdgeClient:
         body = {"approval_token": approval_token} if approval_token else {}
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/approve", body)
 
+    def lint_sql(self, sql: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/sql/lint", {"sql": sql})
+
+    def audit_log(self, *, principal: str | None = None, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if principal:
+            params["principal"] = principal
+        if status:
+            params["status"] = status
+        return self._request("GET", f"/v1/audit?{urllib.parse.urlencode(params)}")
+
+    def query_stats(self, limit: int = 25) -> dict[str, Any]:
+        return self._request("GET", f"/v1/stats/queries?limit={limit}")
+
+    def capabilities(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/capabilities")
+
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
 

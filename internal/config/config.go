@@ -50,8 +50,16 @@ type Config struct {
 	Approvals   ApprovalsConfig `yaml:"approvals"`
 	Cache       CacheConfig     `yaml:"cache"`
 	Vector      VectorConfig    `yaml:"vector"`
+	Audit       AuditConfig     `yaml:"audit"`
 	MCP         MCPConfig       `yaml:"mcp"`
 	Logging     LoggingConfig   `yaml:"logging"`
+}
+
+// AuditConfig configures the immutable query audit ring buffer and optional JSONL SIEM sink.
+type AuditConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	MaxEvents int    `yaml:"max_events"`
+	SinkPath  string `yaml:"sink_path"` // optional JSONL file path for SIEM / Cloud Logging
 }
 
 // ServerConfig controls HTTP listener, timeouts, CORS, studio, and body limits.
@@ -178,9 +186,10 @@ type GuardrailCfg struct {
 	ReadOnlyGlobal      bool           `yaml:"read_only_global"`
 	AllowMultiStatement bool           `yaml:"allow_multi_statement"`
 	RateLimitRPS        float64        `yaml:"rate_limit_rps"`
-	RateLimitBurst      int            `yaml:"rate_limit_burst"`
-	BlockDDL            bool           `yaml:"block_ddl"`
-	CostGate            CostGateConfig `yaml:"cost_gate"`
+	RateLimitBurst        int            `yaml:"rate_limit_burst"`
+	BlockDDL              bool           `yaml:"block_ddl"`
+	BlockUnfilteredWrites bool           `yaml:"block_unfiltered_writes"` // Reject UPDATE/DELETE missing WHERE clause
+	CostGate              CostGateConfig `yaml:"cost_gate"`
 	PII                 PIIConfig      `yaml:"pii"`
 }
 
@@ -328,8 +337,9 @@ func Default() Config {
 			ReadOnlyGlobal:      false,
 			AllowMultiStatement: false,
 			RateLimitRPS:        100,
-			RateLimitBurst:      200,
-			BlockDDL:            true,
+			RateLimitBurst:        200,
+			BlockDDL:              true,
+			BlockUnfilteredWrites: true,
 			CostGate: CostGateConfig{
 				Enabled:               false,
 				ApplyToMCP:            true,
@@ -375,6 +385,10 @@ func Default() Config {
 			Enabled:     true,
 			DefaultTopK: 10,
 			MaxTopK:     100,
+		},
+		Audit: AuditConfig{
+			Enabled:   true,
+			MaxEvents: 2000,
 		},
 		MCP: MCPConfig{
 			Enabled:            true,

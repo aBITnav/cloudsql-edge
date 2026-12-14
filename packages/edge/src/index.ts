@@ -456,6 +456,33 @@ export class CloudSQLEdgeClient {
     );
   }
 
+  /** Static SQL safety & performance linter (zero DB load). */
+  async lintSQL(sqlText: string): Promise<{ valid: boolean; kind: string; safe_read: boolean; issues: Array<{ severity: string; code: string; message: string; suggestion: string }> }> {
+    return this.request("POST", "/v1/sql/lint", { sql: sqlText }, { retryable: true });
+  }
+
+  /** Fetch secret-free recent query, guardrail, and MCP audit events. */
+  async auditLog(opts?: { principal?: string; tenant?: string; status?: string; limit?: number }): Promise<{ events: Array<Record<string, unknown>>; count: number }> {
+    const params = new URLSearchParams();
+    if (opts?.principal) params.set("principal", opts.principal);
+    if (opts?.tenant) params.set("tenant", opts.tenant);
+    if (opts?.status) params.set("status", opts.status);
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return this.request("GET", `/v1/audit${qs}`, undefined, { retryable: true });
+  }
+
+  /** Live normalized SQL fingerprint telemetry and per-tenant attribution. */
+  async queryStats(limit?: number): Promise<{ fingerprints: Array<Record<string, unknown>>; tenants: Array<Record<string, unknown>> }> {
+    const qs = limit !== undefined ? `?limit=${limit}` : "";
+    return this.request("GET", `/v1/stats/queries${qs}`, undefined, { retryable: true });
+  }
+
+  /** Negotiate enabled gateway capabilities for SDKs and AI agents. */
+  async capabilities(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/capabilities", undefined, { retryable: true });
+  }
+
   /** Reject a pending mutation proposal. */
   async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
     return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});
