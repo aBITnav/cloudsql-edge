@@ -9,7 +9,7 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-ARG VERSION=0.1.0
+ARG VERSION=1.0.0
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
 

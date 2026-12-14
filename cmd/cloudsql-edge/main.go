@@ -18,6 +18,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/httpapi"
+	"github.com/aBITnav/cloudsql-edge/internal/observability"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 )
 
@@ -83,7 +84,7 @@ func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", os.Getenv("CLOUDSQL_EDGE_CONFIG"), "Path to cloudsql-edge YAML config file")
 	addrOverride := fs.String("addr", "", "Override HTTP listen address (e.g. :8080)")
-	engineOverride := fs.String("engine", "", "Override database engine (postgres, mysql, mock)")
+	engineOverride := fs.String("engine", "", "Override database engine (postgres, mysql, sqlserver, mock)")
 	insecureDev := fs.Bool("allow-insecure-dev", false, "Allow unauthenticated local dev access (non-production only)")
 	enableStudio := fs.Bool("studio", false, "Enable embedded /studio browser UI (non-production only)")
 	if err := fs.Parse(args); err != nil {
@@ -136,6 +137,10 @@ func runServe(args []string) error {
 	logger := newLogger(cfg.Logging)
 	if cfg.Auth.AllowInsecureDev {
 		logger.Warn("INSECURE DEV MODE ENABLED: unauthenticated requests are permitted (never use in production)")
+	}
+	var shutdownTracing func(context.Context) error
+	if cfg.Tracing.Enabled {
+		shutdownTracing = observability.InitTracing(cfg.Tracing.ServiceName)
 	}
 
 	authenticator, err := auth.NewAuthenticator(cfg.Auth, nil)
@@ -195,6 +200,9 @@ func runServe(args []string) error {
 		logger.Error("http shutdown error", "error", err)
 	}
 	apiServer.Close(shutCtx)
+	if shutdownTracing != nil {
+		_ = shutdownTracing(shutCtx)
+	}
 	logger.Info("cloudsql-edge stopped cleanly")
 	return nil
 }
@@ -215,6 +223,7 @@ func runToken(args []string) error {
 		readOnly := fs.Bool("read-only", false, "Restrict token to read-only SQL")
 		maxRows := fs.Int("max-rows", 0, "Optional per-token max rows cap")
 		timeoutMS := fs.Int("timeout-ms", 0, "Optional per-token statement timeout cap in ms")
+		allowedDBsCSV := fs.String("allowed-db", "", "Optional comma-separated database profile allowlist (e.g. default,analytics)")
 		asJSON := fs.Bool("json", false, "Print structured JSON output")
 		attrs := make(kvFlag)
 		fs.Var(attrs, "attr", "Repeatable signed RLS/auth claim attribute (e.g. --attr tenant_id=acme)")
@@ -237,17 +246,24 @@ func runToken(args []string) error {
 				scopes = append(scopes, t)
 			}
 		}
+		var allowedDBs []string
+		for _, d := range strings.Split(*allowedDBsCSV, ",") {
+			if t := strings.TrimSpace(d); t != "" {
+				allowedDBs = append(allowedDBs, t)
+			}
+		}
 		now := time.Now().UTC()
 		claims := auth.Claims{
-			Issuer:     *issuer,
-			Subject:    *sub,
-			IssuedAt:   now.Unix(),
-			ExpiresAt:  now.Add(*ttl).Unix(),
-			Scopes:     scopes,
-			ReadOnly:   *readOnly,
-			MaxRows:    *maxRows,
-			TimeoutMS:  *timeoutMS,
-			Attributes: map[string]string(attrs),
+			Issuer:           *issuer,
+			Subject:          *sub,
+			IssuedAt:         now.Unix(),
+			ExpiresAt:        now.Add(*ttl).Unix(),
+			Scopes:           scopes,
+			ReadOnly:         *readOnly,
+			MaxRows:          *maxRows,
+			TimeoutMS:        *timeoutMS,
+			Attributes:       map[string]string(attrs),
+			AllowedDatabases: allowedDBs,
 		}
 		tok, err := a.MintToken(*kid, claims)
 		if err != nil {
@@ -259,9 +275,10 @@ func runToken(args []string) error {
 				"sub":        claims.Subject,
 				"kid":        *kid,
 				"scopes":     claims.Scopes,
-				"read_only":  claims.ReadOnly,
-				"attrs":      claims.Attributes,
-				"expires_at": time.Unix(claims.ExpiresAt, 0).UTC().Format(time.RFC3339),
+				"read_only":         claims.ReadOnly,
+				"attrs":             claims.Attributes,
+				"allowed_databases": claims.AllowedDatabases,
+				"expires_at":        time.Unix(claims.ExpiresAt, 0).UTC().Format(time.RFC3339),
 			}, "", "  ")
 			fmt.Println(string(b))
 			return nil
@@ -337,8 +354,8 @@ func printUsage() {
 	fmt.Print(`cloudsql-edge — Enterprise Serverless HTTP Data API & Agentic MCP Control Plane for Google Cloud SQL
 
 Usage:
-  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|mock] [--allow-insecure-dev] [--studio]
-  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--scopes ...] [--attr tenant_id=acme] [--read-only] [--ttl 24h] [--json]
+  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|sqlserver|mock] [--allow-insecure-dev] [--studio]
+  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--scopes ...] [--attr tenant_id=acme] [--allowed-db default,analytics] [--read-only] [--ttl 24h] [--json]
   cloudsql-edge token verify --secret <32+ chars> --token <jwt>
   cloudsql-edge codegen --config <yaml> [--out src/cloudsql-rpc.ts]
   cloudsql-edge init --client <antigravity|cursor|claude|gemini-cli> --url <gateway-url> [--secret <32+ chars>] [--out-dir .]

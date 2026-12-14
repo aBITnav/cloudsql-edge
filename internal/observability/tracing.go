@@ -7,6 +7,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -16,6 +18,23 @@ var propagator = propagation.NewCompositeTextMapPropagator(
 	propagation.TraceContext{},
 	propagation.Baggage{},
 )
+
+// InitTracing registers an OpenTelemetry SDK TracerProvider and W3C TraceContext propagator so
+// every request gets real 128-bit TraceIDs / 64-bit SpanIDs propagated via traceparent headers.
+func InitTracing(serviceName string, opts ...sdktrace.TracerProviderOption) func(context.Context) error {
+	if serviceName == "" {
+		serviceName = "cloudsql-edge"
+	}
+	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
+	providerOpts := append([]sdktrace.TracerProviderOption{
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	}, opts...)
+	tp := sdktrace.NewTracerProvider(providerOpts...)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagator)
+	return tp.Shutdown
+}
 
 // StartHTTPSpan extracts incoming W3C traceparent context and starts a root OpenTelemetry HTTP span.
 func StartHTTPSpan(r *http.Request, spanName string) (context.Context, trace.Span) {
