@@ -1,0 +1,30 @@
+{
+  "name": "@cloudsql/prisma-adapter",
+  "version": "0.1.0",
+  "description": "Prisma Driver Adapter for Google Cloud SQL over serverless HTTPS via cloudsql-edge.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@cloudsql/edge": "workspace:*"
+  },
+  "peerDependencies": {
+    "@prisma/driver-adapter-utils": ">=6.0.0"
+  },
+  "devDependencies": {
+    "@prisma/driver-adapter-utils": "^6.3.0",
+    "typescript": "^5.7.0"
+  },
+  "keywords": ["prisma", "driver-adapter", "cloud-sql", "google-cloud", "edge", "serverless"]
+}

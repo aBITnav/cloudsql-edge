@@ -1,0 +1,30 @@
+{
+  "name": "@cloudsql/drizzle",
+  "version": "0.1.0",
+  "description": "Drop-in Drizzle ORM HTTP driver for Google Cloud SQL via cloudsql-edge (PostgreSQL & MySQL).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@cloudsql/edge": "workspace:*"
+  },
+  "peerDependencies": {
+    "drizzle-orm": ">=0.33.0"
+  },
+  "devDependencies": {
+    "drizzle-orm": "^0.38.0",
+    "typescript": "^5.7.0"
+  },
+  "keywords": ["drizzle-orm", "cloud-sql", "google-cloud", "edge", "serverless"]
+}
