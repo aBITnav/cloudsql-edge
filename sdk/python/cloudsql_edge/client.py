@@ -235,6 +235,26 @@ class CloudSQLEdgeClient:
     def publish_event(self, channel: str, payload: Any) -> dict[str, Any]:
         return self._request("POST", "/v1/events/publish", {"channel": channel, "payload": payload})
 
+    def graphql(self, query: str, variables: dict[str, Any] | None = None, operation_name: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"query": query}
+        if variables:
+            body["variables"] = variables
+        if operation_name:
+            body["operationName"] = operation_name
+        return self._request("POST", "/v1/graphql", body)
+
+    def plan_regressions(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/plans/regressions")
+
+    def approval_card(self, approval_id: str, fmt: str = "elicitation") -> dict[str, Any]:
+        return self._request("GET", f"/v1/approvals/{urllib.parse.quote(approval_id)}/card?format={urllib.parse.quote(fmt)}")
+
+    def mcp_task_create(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        return self.mcp("tasks/create", {"name": name, "arguments": arguments or {}})
+
+    def mcp_task_get(self, task_id: str) -> Any:
+        return self.mcp("tasks/get", {"task_id": task_id})
+
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})
 

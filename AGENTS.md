@@ -4,7 +4,15 @@ This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready
 
 ## Repository Map
 
-- `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve`, `token mint --attr`, `token verify`, `codegen`, `init`, `gate`, `validate-config`, `version`).
+- `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve --pg-wire-listen`, `token mint --aud --attr --allowed-db`, `token verify`, `codegen --from-live --lang ts|drizzle|python|openapi`, `init`, `gate --baseline`, `eval --suite`, `validate-config`, `version`).
+- `internal/graphql/` — Zero-dep auto-generated GraphQL parser, depth/complexity validator, Relay cursor pagination, FK-batched DataLoader joins, introspection, and mutations (`POST /v1/graphql`).
+- `internal/evals/` — Declarative YAML NL2SQL execution-accuracy & RLS/PII/guardrail red-team eval runner (`cloudsql-edge eval`).
+- `internal/pgwire/` — Governed PostgreSQL v3.0 wire-protocol frontend listener (`--pg-wire-listen :5432`) routing legacy `psql`/BI clients through Auth, RLS, ABAC, Quotas, conditional DDM, and Audit logging.
+- `internal/approvals/chatops.go` — Slack Block Kit, GitHub Markdown, and MCP 2026 Elicitation (`elicitation/create`) approval cards + `/v1/approvals/callback`.
+- `internal/guardrails/planmonitor.go` — Baseline `EXPLAIN` plan drift & `Seq Scan` regression monitor (`GET /v1/plans/regressions`).
+- `internal/httpapi/bulkhead.go` — Per-tenant & global concurrency bulkheads with `503` + `Retry-After` load shedding.
+- `internal/observability/otlp.go` & `internal/audit/bigquery_sink.go` — Zero-dep OTLP/HTTP JSON trace exporter & batched BigQuery `tabledata.insertAll` audit sink.
+- `internal/realtime/cdc.go` — Live Postgres `LISTEN/NOTIFY` & WAL CDC bridge fanning out to SSE, HTTP webhooks, and Google Cloud Pub/Sub REST.
 - `internal/config/` — YAML + `${ENV}` expansion + strict startup validation (multi-DB `databases`, RLS, RYOW, Cost Gate, Quotas, ABAC, PII, Approvals, Memory/Redis SWR Cache, `pgvector` + Embedder, Semantic Metrics, PITR Sandboxes, Realtime SSE, Auto-REST CRUD, OTel Tracing, SIEM Audit Webhook, MCP, pool-safe `QueryExecMode`).
 - `internal/auth/` — Zero-trust authentication: HS256 scoped JWTs with multi-key rotation (`kid`), signed `attrs`, & `allowed_databases`, Google OIDC ID tokens (`idtoken`), constant-time SHA-256 static API keys, and `ResolveRLSSessionVars()`.
 - `internal/guardrails/` —
@@ -47,7 +55,8 @@ PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
 make build
 CLOUDSQL_EDGE_SIGNING_SECRET="0123456789abcdef0123456789abcdef" \
   ./bin/cloudsql-edge validate-config --config=cloudsql-edge.example.yaml
-./bin/cloudsql-edge codegen --config=cloudsql-edge.example.yaml
+./bin/cloudsql-edge codegen --from-live --engine mock --lang drizzle
+./bin/cloudsql-edge eval --suite examples/evals/cloudsql-eval-suite.yaml --markdown
 ./bin/cloudsql-edge gate --files "migrations/*.sql" --dialect postgres --fail-on error --markdown
 ./bin/cloudsql-edge init --client antigravity --url http://localhost:8080 --out-dir /tmp/test-init
 

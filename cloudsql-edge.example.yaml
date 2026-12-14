@@ -76,6 +76,13 @@ auth:
       - "tx"
       - "mcp"
     default_read_only: false
+  oauth21:
+    enabled: true
+    resource_url: "https://cloudsql-edge.example.com"
+    authorization_servers:
+      - "https://accounts.google.com"
+    scopes_supported: ["query:read", "query:write", "tx", "mcp", "approve"]
+    require_resource_audience: false # Set true to strictly enforce RFC 8707 aud == resource_url
 
 guardrails:
   default_max_rows: 1000
@@ -105,6 +112,15 @@ guardrails:
       effect: deny
       when: "channel == 'mcp' && kind == 'write' && weekday_utc >= 6"
       message: "Autonomous agent writes are frozen during weekend change windows (UTC)."
+  bulkhead:
+    enabled: true
+    max_concurrent_per_tenant: 16
+    max_global_inflight: 128
+    retry_after_seconds: 2
+  plan_monitor:
+    enabled: true
+    cost_regression_factor: 2.5
+    alert_on_seq_scan_regress: true
   pii:
     enabled: true
     apply_to_http: false
@@ -116,6 +132,9 @@ guardrails:
         action: deny
       - column: "users.ssn"
         action: deny
+      - column: "users.email"
+        action: allow
+        when: "attr.role == 'billing_admin'"
       - column: "users.email"
         action: mask
 
@@ -194,6 +213,9 @@ realtime:
   allowed_channels: ["orders_changed", "approvals"]
   max_subscribers: 256
   heartbeat_interval: 20s
+  postgres_listen: false # Set true to bridge live Postgres LISTEN/NOTIFY into SSE/webhooks/PubSub
+  cdc_webhook_url: "" # Optional webhook URL receiving normalized CDC/NOTIFY JSON events
+  pubsub_endpoint: "" # Optional Google Cloud Pub/Sub REST topic publish URL
 
 rest:
   enabled: true
@@ -207,15 +229,30 @@ rest:
       default_limit: 50
       max_limit: 500
 
+graphql:
+  enabled: true
+  max_depth: 5
+  max_complexity: 100
+  enable_introspection: true
+
+pgwire:
+  enabled: false # Set true or pass --pg-wire-listen :5432 for governed psql/BI wire access
+  addr: ":5432"
+  default_database: "default"
+
 audit:
   enabled: true
   max_events: 2000
   sink_path: "" # Optional local JSONL file path
-  webhook_url: "" # Optional SIEM / BigQuery / Splunk async HTTP collector URL
+  webhook_url: "" # Optional SIEM HTTP collector URL
+  bigquery_table: "" # Optional "project.dataset.table" for batched BigQuery tabledata.insertAll
+  batch_size: 50
+  flush_interval: 5s
 
 tracing:
   enabled: true
   service_name: "cloudsql-edge"
+  otlp_endpoint: "" # Optional OTLP/HTTP endpoint (or set OTEL_EXPORTER_OTLP_ENDPOINT)
 
 mcp:
   enabled: true

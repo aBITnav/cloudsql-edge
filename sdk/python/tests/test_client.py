@@ -26,7 +26,17 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
                 return 200, json.dumps({"approval_id": "apr_1", "status": "reverted"}).encode()
             if req.full_url.endswith("/v1/events/publish"):
                 return 200, json.dumps({"delivered": 1, "event": {"channel": "orders"}}).encode()
+            if req.full_url.endswith("/v1/graphql"):
+                return 200, json.dumps({"data": {"users": [{"id": 1, "email": "alice@example.com"}]}}).encode()
+            if req.full_url.endswith("/v1/plans/regressions"):
+                return 200, json.dumps({"enabled": True, "regressions": [], "baselines": []}).encode()
+            if "/v1/approvals/apr_1/card" in req.full_url:
+                return 200, json.dumps({"method": "elicitation/create"}).encode()
             if req.full_url.endswith("/mcp"):
+                if body["method"] == "tasks/create":
+                    return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"task_id": "task_99", "status": "queued"}}).encode()
+                if body["method"] == "tasks/get":
+                    return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"task_id": "task_99", "status": "completed"}}).encode()
                 if body["method"] == "tools/list":
                     return 200, json.dumps({
                         "jsonrpc": "2.0",
@@ -65,6 +75,20 @@ class TestCloudSQLEdgePythonSDK(unittest.TestCase):
 
         pub = client.publish_event("orders", {"id": 101})
         self.assertEqual(pub["delivered"], 1)
+
+        gql = client.graphql("{ users { id email } }")
+        self.assertEqual(gql["data"]["users"][0]["id"], 1)
+
+        plans = client.plan_regressions()
+        self.assertTrue(plans["enabled"])
+
+        card = client.approval_card("apr_1", "elicitation")
+        self.assertEqual(card["method"], "elicitation/create")
+
+        t_created = client.mcp_task_create("cloudsql_search_schema", {"query": "users"})
+        self.assertEqual(t_created["task_id"], "task_99")
+        t_polled = client.mcp_task_get("task_99")
+        self.assertEqual(t_polled["status"], "completed")
 
         adk_tools = load_agent_tools(client)
         self.assertEqual(len(adk_tools), 1)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aBITnav/cloudsql-edge/internal/audit"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
 )
@@ -24,6 +25,7 @@ func runGate(args []string) error {
 	pattern := fs.String("files", "", "Glob pattern or comma-separated SQL file paths to check (e.g. 'migrations/*.sql')")
 	dialect := fs.String("dialect", "postgres", "Target SQL dialect: postgres | mysql | sqlserver")
 	failOn := fs.String("fail-on", "error", "Minimum issue severity that fails CI: critical | error | warn | info")
+	baselinePath := fs.String("baseline", "", "Optional JSON file of EXPLAIN PlanRegression entries from GET /v1/plans/regressions")
 	markdown := fs.Bool("markdown", false, "Emit Markdown summary suitable for GitHub PR comments")
 	asJSON := fs.Bool("json", false, "Emit structured JSON report")
 	if err := fs.Parse(args); err != nil {
@@ -57,6 +59,27 @@ func runGate(args []string) error {
 	engKind := config.EngineKind(strings.ToLower(strings.TrimSpace(*dialect)))
 	threshold := severityRank(*failOn)
 
+	planRegressions := map[string]guardrails.PlanRegression{}
+	if strings.TrimSpace(*baselinePath) != "" {
+		rawBase, err := os.ReadFile(*baselinePath)
+		if err != nil {
+			return fmt.Errorf("read baseline %q: %w", *baselinePath, err)
+		}
+		var list []guardrails.PlanRegression
+		if err := json.Unmarshal(rawBase, &list); err != nil {
+			var wrapped struct {
+				Regressions []guardrails.PlanRegression `json:"regressions"`
+			}
+			if err2 := json.Unmarshal(rawBase, &wrapped); err2 != nil {
+				return fmt.Errorf("parse baseline JSON %q: %w", *baselinePath, err)
+			}
+			list = wrapped.Regressions
+		}
+		for _, r := range list {
+			planRegressions[r.FingerprintID] = r
+		}
+	}
+
 	var reports []gateFileReport
 	failed := false
 	totalIssues := 0
@@ -82,6 +105,25 @@ func runGate(args []string) error {
 				totalIssues++
 				if severityRank(iss.Severity) >= threshold {
 					failed = true
+				}
+			}
+			if len(planRegressions) > 0 {
+				fpID := audit.FingerprintHash(audit.FingerprintSQL(stmt))
+				if reg, hit := planRegressions[fpID]; hit {
+					sev := reg.Severity
+					if sev == "" {
+						sev = "error"
+					}
+					agg.Issues = append(agg.Issues, guardrails.LintIssue{
+						Code:       "PLAN_REGRESSION",
+						Severity:   sev,
+						Message:    fmt.Sprintf("EXPLAIN regression detected for %s: %s", fpID, reg.Reason),
+						Suggestion: "Inspect GET /v1/plans/regressions and add a covering index before merging.",
+					})
+					totalIssues++
+					if severityRank(sev) >= threshold {
+						failed = true
+					}
 				}
 			}
 		}

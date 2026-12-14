@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -79,6 +80,7 @@ type Logger struct {
 	tenants      map[string]*TenantStats
 	sinkPath     string
 	webhookURL   string
+	bqSink       *BatchedBigQuerySink
 	httpClient   *http.Client
 }
 
@@ -102,6 +104,24 @@ func (l *Logger) SetWebhookURL(url string) {
 	l.mu.Lock()
 	l.webhookURL = strings.TrimSpace(url)
 	l.mu.Unlock()
+}
+
+// SetBigQuerySink attaches a batched BigQuery tabledata.insertAll sink.
+func (l *Logger) SetBigQuerySink(sink *BatchedBigQuerySink) {
+	l.mu.Lock()
+	l.bqSink = sink
+	l.mu.Unlock()
+}
+
+// Close flushes any attached batched audit sink cleanly.
+func (l *Logger) Close(ctx context.Context) error {
+	l.mu.RLock()
+	bq := l.bqSink
+	l.mu.RUnlock()
+	if bq != nil {
+		return bq.Close(ctx)
+	}
+	return nil
 }
 
 // Record stores an audit event, updates fingerprint & tenant telemetry, and optionally appends to JSONL sink.
@@ -167,7 +187,12 @@ func (l *Logger) Record(ev Event) {
 	}
 	sink := l.sinkPath
 	webhook := l.webhookURL
+	bq := l.bqSink
 	l.mu.Unlock()
+
+	if bq != nil {
+		bq.Enqueue(ev)
+	}
 
 	if sink != "" {
 		if b, err := json.Marshal(ev); err == nil {

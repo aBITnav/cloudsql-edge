@@ -28,6 +28,7 @@ type Registry struct {
 	costGateBlocked  atomic.Int64
 	piiRedactedCells atomic.Int64
 	dryRuns          atomic.Int64
+	bulkheadRejected atomic.Int64
 	startedAt        time.Time
 }
 
@@ -112,6 +113,9 @@ func (r *Registry) ObservePIIRedacted(n int) {
 // ObserveDryRun increments the transactional dry-run execution counter.
 func (r *Registry) ObserveDryRun() { r.dryRuns.Add(1) }
 
+// ObserveBulkheadRejected increments the per-tenant / global bulkhead load-shedding counter.
+func (r *Registry) ObserveBulkheadRejected() { r.bulkheadRejected.Add(1) }
+
 // WritePrometheus writes all metrics in Prometheus text exposition format (0.0.4).
 func (r *Registry) WritePrometheus(w io.Writer, poolStats db.PoolStats, activeTxs int, activeWS int64, pendingApprovals int, cacheEntries int) {
 	r.mu.RLock()
@@ -180,6 +184,10 @@ func (r *Registry) WritePrometheus(w io.Writer, poolStats db.PoolStats, activeTx
 	fmt.Fprintf(w, "# HELP cloudsql_edge_dry_runs_total Transactional dry-run mutations executed and rolled back.\n")
 	fmt.Fprintf(w, "# TYPE cloudsql_edge_dry_runs_total counter\n")
 	fmt.Fprintf(w, "cloudsql_edge_dry_runs_total %d\n", r.dryRuns.Load())
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_bulkhead_rejected_total Requests load-shed by per-tenant or global concurrency bulkheads.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_bulkhead_rejected_total counter\n")
+	fmt.Fprintf(w, "cloudsql_edge_bulkhead_rejected_total %d\n", r.bulkheadRejected.Load())
 
 	fmt.Fprintf(w, "# HELP cloudsql_edge_pending_approvals Pending human-in-the-loop mutation approvals.\n")
 	fmt.Fprintf(w, "# TYPE cloudsql_edge_pending_approvals gauge\n")

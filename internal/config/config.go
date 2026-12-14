@@ -55,20 +55,25 @@ type Config struct {
 	Vector       VectorConfig              `yaml:"vector"`
 	MetricsLayer MetricsLayerConfig        `yaml:"metrics_layer"` // Verified Semantic Layer
 	Sandbox      SandboxConfig             `yaml:"sandbox"`       // Ephemeral PITR Cloud SQL clones
-	Realtime     RealtimeConfig            `yaml:"realtime"`      // Postgres LISTEN/NOTIFY SSE
+	Realtime     RealtimeConfig            `yaml:"realtime"`      // Postgres LISTEN/NOTIFY SSE & CDC bridge
 	REST         RESTConfig                `yaml:"rest"`          // Declarative Auto-REST CRUD
-	Tracing      TracingConfig             `yaml:"tracing"`       // OpenTelemetry tracing
+	GraphQL      GraphQLConfig             `yaml:"graphql"`       // Auto-generated GraphQL over allowlisted entities
+	PGWire       PGWireConfig              `yaml:"pgwire"`        // Governed PostgreSQL v3 wire listener
+	Tracing      TracingConfig             `yaml:"tracing"`       // OpenTelemetry tracing & OTLP exporter
 	Audit        AuditConfig               `yaml:"audit"`
 	MCP          MCPConfig                 `yaml:"mcp"`
 	Logging      LoggingConfig             `yaml:"logging"`
 }
 
-// AuditConfig configures the immutable query audit ring buffer and optional JSONL / SIEM webhook sink.
+// AuditConfig configures the immutable query audit ring buffer and optional JSONL / SIEM / BigQuery sinks.
 type AuditConfig struct {
-	Enabled    bool   `yaml:"enabled"`
-	MaxEvents  int    `yaml:"max_events"`
-	SinkPath   string `yaml:"sink_path"`   // optional JSONL file path for Cloud Logging / SIEM
-	WebhookURL string `yaml:"webhook_url"` // optional HTTP SIEM / BigQuery collector endpoint
+	Enabled       bool          `yaml:"enabled"`
+	MaxEvents     int           `yaml:"max_events"`
+	SinkPath      string        `yaml:"sink_path"`      // optional JSONL file path for Cloud Logging / SIEM
+	WebhookURL    string        `yaml:"webhook_url"`    // optional HTTP SIEM collector endpoint
+	BigQueryTable string        `yaml:"bigquery_table"` // optional "project.dataset.table" for batched BigQuery insertAll
+	BatchSize     int           `yaml:"batch_size"`     // default: 50
+	FlushInterval time.Duration `yaml:"flush_interval"` // default: 5s
 }
 
 // MetricsLayerConfig defines verified business KPIs so agents query consistent SQL definitions.
@@ -99,12 +104,31 @@ type SandboxConfig struct {
 	MockMode       bool          `yaml:"mock_mode"`
 }
 
-// RealtimeConfig configures SSE push streams over Postgres LISTEN/NOTIFY.
+// RealtimeConfig configures SSE push streams and live Postgres LISTEN/NOTIFY + CDC fan-out.
 type RealtimeConfig struct {
 	Enabled           bool          `yaml:"enabled"`
 	AllowedChannels   []string      `yaml:"allowed_channels"`
 	MaxSubscribers    int           `yaml:"max_subscribers"`
 	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`
+	PostgresListen    bool          `yaml:"postgres_listen"` // Bridge live Postgres LISTEN/NOTIFY into SSE/webhooks
+	CDCWebhookURL     string        `yaml:"cdc_webhook_url"` // Optional webhook receiving CDC/NOTIFY events
+	PubSubEndpoint    string        `yaml:"pubsub_endpoint"` // Optional Google Cloud Pub/Sub REST publish URL
+}
+
+// GraphQLConfig configures the opt-in auto-generated GraphQL endpoint over allowlisted REST entities.
+type GraphQLConfig struct {
+	Enabled             bool `yaml:"enabled"`
+	MaxDepth            int  `yaml:"max_depth"`
+	MaxComplexity       int  `yaml:"max_complexity"`
+	EnableIntrospection bool `yaml:"enable_introspection"`
+}
+
+// PGWireConfig configures the optional governed PostgreSQL v3 wire listener (--pg-wire-listen).
+type PGWireConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	Addr            string `yaml:"addr"`
+	DefaultDatabase string `yaml:"default_database"`
+	DefaultTenant   string `yaml:"default_tenant"`
 }
 
 // RESTEntityConfig exposes a single table via declarative Auto-REST CRUD with RLS enforcement.
@@ -125,10 +149,12 @@ type RESTConfig struct {
 	Entities []RESTEntityConfig `yaml:"entities"`
 }
 
-// TracingConfig configures OpenTelemetry distributed tracing.
+// TracingConfig configures OpenTelemetry distributed tracing and optional OTLP/HTTP export.
 type TracingConfig struct {
-	Enabled     bool   `yaml:"enabled"`
-	ServiceName string `yaml:"service_name"`
+	Enabled      bool              `yaml:"enabled"`
+	ServiceName  string            `yaml:"service_name"`
+	OTLPEndpoint string            `yaml:"otlp_endpoint"` // e.g. "https://otel.example.com/v1/traces" (or OTEL_EXPORTER_OTLP_ENDPOINT)
+	OTLPHeaders  map[string]string `yaml:"otlp_headers"`
 }
 
 // ServerConfig controls HTTP listener, timeouts, CORS, studio, and body limits.
@@ -181,12 +207,22 @@ type DatabaseConfig struct {
 	SSLMode             string        `yaml:"ssl_mode"`
 }
 
-// AuthConfig configures edge token signing, Google OIDC, and static API keys.
+// OAuth21Config configures MCP 2026 OAuth 2.1 Protected Resource Metadata (RFC 9728) & Resource Indicators (RFC 8707).
+type OAuth21Config struct {
+	Enabled                 bool     `yaml:"enabled"`
+	ResourceURL             string   `yaml:"resource_url"` // Canonical RFC 8707 resource URI (defaults to server.public_base_url)
+	AuthorizationServers    []string `yaml:"authorization_servers"`
+	ScopesSupported         []string `yaml:"scopes_supported"`
+	RequireResourceAudience bool     `yaml:"require_resource_audience"` // Strictly require JWT aud/resource == ResourceURL
+}
+
+// AuthConfig configures edge token signing, Google OIDC, OAuth 2.1 metadata, and static API keys.
 type AuthConfig struct {
 	AllowInsecureDev bool              `yaml:"allow_insecure_dev"`
 	Issuer           string            `yaml:"issuer"`
 	SigningKeys      []SigningKey      `yaml:"signing_keys"`
 	OIDC             OIDCConfig        `yaml:"oidc"`
+	OAuth21          OAuth21Config     `yaml:"oauth21"`
 	APIKeys          []StaticAPIKeyCfg `yaml:"api_keys"`
 }
 
@@ -246,10 +282,26 @@ type CostGateConfig struct {
 	BlockSeqScanAboveRows int64   `yaml:"block_seq_scan_above_rows"`
 }
 
-// ColumnPolicy defines a column-level PII masking or denial rule.
+// BulkheadConfig enforces per-tenant and global in-flight query concurrency caps with 503 load shedding.
+type BulkheadConfig struct {
+	Enabled                bool `yaml:"enabled"`
+	MaxConcurrentPerTenant int  `yaml:"max_concurrent_per_tenant"`
+	MaxGlobalInFlight      int  `yaml:"max_global_inflight"`
+	RetryAfterSeconds      int  `yaml:"retry_after_seconds"`
+}
+
+// PlanMonitorConfig snapshots baseline EXPLAIN plans per fingerprint and alerts on plan/cost regressions.
+type PlanMonitorConfig struct {
+	Enabled                 bool    `yaml:"enabled"`
+	CostRegressionFactor    float64 `yaml:"cost_regression_factor"`     // Alert when cost > baseline * factor (default 2.5)
+	AlertOnSeqScanRegress   bool    `yaml:"alert_on_seq_scan_regress"`  // Alert when index scan degrades to Seq Scan
+}
+
+// ColumnPolicy defines a column-level PII masking or denial rule, optionally conditional on principal/channel attributes (DDM).
 type ColumnPolicy struct {
 	Column string `yaml:"column"` // e.g. "password_hash", "users.ssn", "*.api_secret"
 	Action string `yaml:"action"` // "deny" | "mask" | "hash"
+	When   string `yaml:"when"`   // Optional ABAC expression (e.g. "attr.role != 'billing_admin'")
 }
 
 // PIIConfig configures middleware PII redaction, column policies, and prompt-injection fencing.
@@ -276,10 +328,12 @@ type GuardrailCfg struct {
 	RateLimitBurst        int            `yaml:"rate_limit_burst"`
 	BlockDDL              bool           `yaml:"block_ddl"`
 	BlockUnfilteredWrites bool           `yaml:"block_unfiltered_writes"` // Reject UPDATE/DELETE missing WHERE clause
-	CostGate              CostGateConfig `yaml:"cost_gate"`
-	PII                 PIIConfig      `yaml:"pii"`
-	Quota               QuotaConfig    `yaml:"quota"`      // Cumulative DB cost & row-scan budgets
-	ABACRules           []ABACRule     `yaml:"abac_rules"` // Policy-as-code & change windows
+	CostGate              CostGateConfig    `yaml:"cost_gate"`
+	PII                   PIIConfig         `yaml:"pii"`
+	Quota                 QuotaConfig       `yaml:"quota"`        // Cumulative DB cost & row-scan budgets
+	ABACRules             []ABACRule        `yaml:"abac_rules"`   // Policy-as-code & change windows
+	Bulkhead              BulkheadConfig    `yaml:"bulkhead"`     // Per-tenant concurrency bulkheads & load shedding
+	PlanMonitor           PlanMonitorConfig `yaml:"plan_monitor"` // Baseline EXPLAIN plan drift monitor
 }
 
 // TxConfig configures interactive HTTP transactions.
@@ -695,6 +749,15 @@ func applyEnv(cfg *Config) {
 		cfg.MCP.EnableReadOnlySQL = v
 	}
 
+	// Observability & PGWire env vars
+	if v := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); v != "" && cfg.Tracing.OTLPEndpoint == "" {
+		cfg.Tracing.OTLPEndpoint = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("CLOUDSQL_EDGE_PGWIRE_ADDR"); v != "" {
+		cfg.PGWire.Enabled = true
+		cfg.PGWire.Addr = strings.TrimSpace(v)
+	}
+
 	// Logging
 	if v := os.Getenv("CLOUDSQL_EDGE_LOG_LEVEL"); v != "" {
 		cfg.Logging.Level = strings.ToLower(strings.TrimSpace(v))
@@ -797,9 +860,9 @@ func (c Config) Validate() error {
 	}
 	for i, col := range c.Guardrails.PII.Columns {
 		switch strings.ToLower(col.Action) {
-		case "deny", "mask", "hash":
+		case "deny", "mask", "hash", "allow", "none":
 		default:
-			errs = append(errs, fmt.Errorf("guardrails.pii.columns[%d].action must be deny, mask, or hash (got %q)", i, col.Action))
+			errs = append(errs, fmt.Errorf("guardrails.pii.columns[%d].action must be deny, mask, hash, allow, or none (got %q)", i, col.Action))
 		}
 	}
 

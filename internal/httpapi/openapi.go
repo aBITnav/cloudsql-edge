@@ -240,6 +240,42 @@ func BuildOpenAPISpec(cfg config.Config, dialect config.EngineKind) map[string]a
 					"responses":   map[string]any{"200": map[string]any{"description": "Gateway capabilities"}},
 				},
 			},
+			"/.well-known/oauth-protected-resource": map[string]any{
+				"get": map[string]any{
+					"operationId": "oauthProtectedResourceMetadata",
+					"summary":     "RFC 9728 OAuth 2.1 Protected Resource Metadata for MCP 2026 SSO discovery",
+					"security":    []map[string]any{},
+					"responses":   map[string]any{"200": map[string]any{"description": "OAuth 2.1 Protected Resource Metadata"}},
+				},
+			},
+			"/v1/graphql": map[string]any{
+				"post": map[string]any{
+					"operationId": "executeGraphQL",
+					"summary":     "Auto-generated GraphQL queries, Relay connections, batched FK joins, introspection, and mutations",
+					"responses":   map[string]any{"200": map[string]any{"description": "GraphQL response envelope"}},
+				},
+			},
+			"/v1/plans/regressions": map[string]any{
+				"get": map[string]any{
+					"operationId": "getPlanRegressions",
+					"summary":     "Inspect detected EXPLAIN plan regressions and recorded baseline snapshots",
+					"responses":   map[string]any{"200": map[string]any{"description": "Plan regressions and baselines"}},
+				},
+			},
+			"/v1/approvals/{id}/card": map[string]any{
+				"get": map[string]any{
+					"operationId": "getApprovalCard",
+					"summary":     "Render Slack Block Kit, GitHub Markdown, or MCP Elicitation approval card",
+					"responses":   map[string]any{"200": map[string]any{"description": "ChatOps / Elicitation card"}},
+				},
+			},
+			"/v1/approvals/callback": map[string]any{
+				"post": map[string]any{
+					"operationId": "handleApprovalCallback",
+					"summary":     "Process signed ChatOps / MCP Elicitation approve or reject callback",
+					"responses":   map[string]any{"200": map[string]any{"description": "Updated approval proposal"}},
+				},
+			},
 			"/v1/approvals/{id}/revert": map[string]any{
 				"post": map[string]any{
 					"operationId": "revertApprovedMutation",
@@ -399,7 +435,11 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	fmt.Fprintf(&b, "- Verified Semantic Metrics Layer: `%v`\n", cfg.MetricsLayer.Enabled)
 	fmt.Fprintf(&b, "- Realtime SSE Event Push: `%v`\n", cfg.Realtime.Enabled)
 	fmt.Fprintf(&b, "- Auto-Generated REST CRUD Layer: `%v`\n", cfg.REST.Enabled)
-	fmt.Fprintf(&b, "- OpenTelemetry W3C Tracing: `%v`\n", cfg.Tracing.Enabled)
+	fmt.Fprintf(&b, "- Auto-Generated GraphQL Endpoint (`/v1/graphql`): `%v`\n", cfg.GraphQL.Enabled)
+	fmt.Fprintf(&b, "- Per-Tenant Concurrency Bulkheads: `%v`\n", cfg.Guardrails.Bulkhead.Enabled)
+	fmt.Fprintf(&b, "- EXPLAIN Plan Regression Monitor: `%v`\n", cfg.Guardrails.PlanMonitor.Enabled)
+	fmt.Fprintf(&b, "- Governed PostgreSQL Wire Listener: `%v`\n", cfg.PGWire.Enabled)
+	fmt.Fprintf(&b, "- OpenTelemetry W3C Tracing: `%v` (OTLP Export: `%v`)\n", cfg.Tracing.Enabled, cfg.Tracing.OTLPEndpoint != "")
 	fmt.Fprintf(&b, "- Interactive HTTP Transactions: `%v`\n", cfg.Tx.Enabled)
 	fmt.Fprintf(&b, "- WebSocket Wire Tunnel: `%v`\n", cfg.WebSocket.Enabled)
 	fmt.Fprintf(&b, "- Native MCP Server (`/mcp`): `%v` (Compact Output: `%v`)\n\n", cfg.MCP.Enabled, cfg.MCP.CompactOutput)
@@ -423,8 +463,12 @@ func BuildLLMsTxt(cfg config.Config, dialect config.EngineKind) string {
 	b.WriteString("- `GET /v1/sandboxes`, `POST /v1/sandboxes`, `DELETE /v1/sandboxes/{id}` — Ephemeral Cloud SQL PITR clone sandboxes\n")
 	b.WriteString("- `GET /v1/events?channel=...`, `POST /v1/events/publish` — Tenant-scoped Realtime SSE push\n")
 	b.WriteString("- `GET|POST /v1/rest/{entity}`, `GET|PATCH|DELETE /v1/rest/{entity}/{id}` — Auto-generated allowlisted REST CRUD\n")
+	b.WriteString("- `POST /v1/graphql` — Auto-generated GraphQL (Relay connections, batched FK joins, introspection, mutations)\n")
+	b.WriteString("- `GET /v1/plans/regressions` — EXPLAIN baseline plan drift & regression alerts\n")
 	b.WriteString("- `POST /v1/cache/invalidate` — Tag-based SWR cache invalidation (local or Memorystore Redis/Valkey)\n")
-	b.WriteString("- `POST /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`cloudsql_search_schema`, `cloudsql_lint_sql`, `cloudsql_dry_run_mutation`, `cloudsql_explain_query`, `cloudsql_semantic_search`, `cloudsql_query_metric`, `cloudsql_create_sandbox`, `cloudsql_delete_sandbox`, `cloudsql_revert_approval`, `cloudsql_slow_queries`, `cloudsql_health_advisors`, `cloudsql_audit_log`, plus declarative tools)\n")
+	b.WriteString("- `GET /.well-known/oauth-protected-resource` — MCP 2026 RFC 9728 OAuth 2.1 metadata\n")
+	b.WriteString("- `GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback` — ChatOps & MCP Elicitation approvals\n")
+	b.WriteString("- `POST /mcp` — Streamable HTTP MCP 2026 JSON-RPC 2.0 (`tools/*`, `resources/*`, `prompts/*`, `tasks/*`, stateless `Mcp-Method`/`Mcp-Name` headers)\n")
 	b.WriteString("- `GET /openapi.json` — OpenAPI 3.1 schema\n")
 	b.WriteString("- `GET /healthz`, `GET /readyz`, `GET /metrics` — Health & Prometheus observability\n\n")
 

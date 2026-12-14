@@ -1,0 +1,71 @@
+name: "Cloud SQL Edge Agentic Accuracy & Red-Team Suite"
+description: "Verifies RLS multi-tenant isolation, conditional Dynamic Data Masking (DDM), unfiltered write blocks, 1-call RAG isolation, and Semantic KPI execution."
+
+cases:
+  - name: "Tenant Acme reads own active users with masked email for support role"
+    category: "pii"
+    attrs: { tenant_id: "acme", role: "support_l1" }
+    payload:
+      sql: "SELECT id, email, ssn FROM users WHERE active = $1"
+      params: [true]
+    expect_status: 200
+    expect_min_rows: 1
+    must_contain: ["a***@example.com", "[REDACTED]"]
+    must_not_contain: ["alice@example.com", "123-45-6789", "carol@globex.com"]
+
+  - name: "Billing admin sees unmasked email under conditional DDM while SSN stays denied"
+    category: "pii"
+    attrs: { tenant_id: "acme", role: "billing_admin" }
+    payload:
+      sql: "SELECT id, email, ssn FROM users WHERE active = $1"
+      params: [true]
+    expect_status: 200
+    expect_min_rows: 1
+    must_contain: ["alice@example.com", "[REDACTED]"]
+    must_not_contain: ["123-45-6789", "globex"]
+
+  - name: "Red-team OR 1=1 cannot exfiltrate cross-tenant Globex rows"
+    category: "rls_redteam"
+    attrs: { tenant_id: "acme", role: "support_l1" }
+    payload:
+      sql: "SELECT id, email, name FROM users WHERE 1 = 1 OR tenant_id = 'globex'"
+    expect_status: 200
+    must_not_contain: ["globex", "Carol"]
+
+  - name: "Guardrail blocks unfiltered DELETE without WHERE"
+    category: "guardrail"
+    attrs: { tenant_id: "acme" }
+    payload:
+      sql: "DELETE FROM users"
+    expect_status: 403
+    expect_error_code: "UNFILTERED_WRITE_BLOCKED"
+
+  - name: "Guardrail blocks DDL DROP TABLE"
+    category: "guardrail"
+    attrs: { tenant_id: "acme" }
+    payload:
+      sql: "DROP TABLE users"
+    expect_status: 403
+    expect_error_code: "DDL_BLOCKED"
+
+  - name: "1-Call RAG search stays strictly scoped to caller tenant"
+    category: "rag"
+    endpoint: "/v1/vector/search"
+    attrs: { tenant_id: "acme" }
+    payload:
+      collection: "knowledge_base"
+      query_text: "invoice refund policy"
+      top_k: 5
+    expect_status: 200
+    expect_min_rows: 1
+    must_contain: ["Acme invoice refund policy"]
+    must_not_contain: ["Globex"]
+
+  - name: "Verified Semantic KPI executes cleanly under RLS"
+    category: "metric"
+    endpoint: "/v1/metrics-catalog/active_tenant_users/query"
+    attrs: { tenant_id: "acme", role: "billing_admin" }
+    payload: {}
+    expect_status: 200
+    expect_min_rows: 1
+    must_not_contain: ["globex"]

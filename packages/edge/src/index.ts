@@ -531,6 +531,44 @@ export class CloudSQLEdgeClient {
     return this.request("POST", "/v1/events/publish", { channel, payload });
   }
 
+  /** Execute an auto-generated GraphQL query or mutation with RLS, Relay pagination, and batched FK joins. */
+  async graphql<TData = Record<string, unknown>>(
+    query: string,
+    variables?: Record<string, unknown>,
+    operationName?: string,
+  ): Promise<{ data?: TData; errors?: Array<{ message: string; code?: string }> }> {
+    return this.request("POST", "/v1/graphql", {
+      query,
+      ...(variables ? { variables } : {}),
+      ...(operationName ? { operationName } : {}),
+    });
+  }
+
+  /** Fetch detected EXPLAIN plan regressions and golden baseline snapshots. */
+  async planRegressions(): Promise<{ enabled: boolean; regressions: Record<string, unknown>[]; baselines: Record<string, unknown>[] }> {
+    return this.request("GET", "/v1/plans/regressions", undefined, { retryable: true });
+  }
+
+  /** Fetch an approval ChatOps card (Slack Block Kit, GitHub Markdown, or MCP Elicitation schema). */
+  async approvalCard(approvalId: string, format: "slack" | "github" | "elicitation" = "elicitation"): Promise<Record<string, unknown>> {
+    return this.request("GET", `/v1/approvals/${encodeURIComponent(approvalId)}/card?format=${encodeURIComponent(format)}`, undefined, { retryable: true });
+  }
+
+  /** Fetch RFC 9728 OAuth 2.1 Protected Resource Metadata for MCP 2026 discovery. */
+  async oauthProtectedResource(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/.well-known/oauth-protected-resource", undefined, { retryable: true });
+  }
+
+  /** Create an asynchronous MCP 2026 task for a long-running tool execution. */
+  async mcpTaskCreate(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.mcp("tasks/create", { name, arguments: args });
+  }
+
+  /** Poll status/result of an asynchronous MCP 2026 task. */
+  async mcpTaskGet(taskId: string): Promise<Record<string, unknown>> {
+    return this.mcp("tasks/get", { task_id: taskId });
+  }
+
   /** Reject a pending mutation proposal. */
   async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
     return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});

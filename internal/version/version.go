@@ -4,7 +4,7 @@ import "runtime"
 
 // Build metadata populated via -ldflags at build time.
 var (
-	Version   = "1.0.0-dev"
+	Version   = "2.0.0-dev"
 	Commit    = "none"
 	BuildDate = "unknown"
 )
