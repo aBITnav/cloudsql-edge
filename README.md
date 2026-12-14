@@ -1,6 +1,6 @@
 # cloudsql-edge
 
-**Enterprise Serverless HTTP Data API, Edge ORM & WebSocket Drivers, Realtime SSE, Auto-REST CRUD, and Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
+**Enterprise Serverless HTTP Data API, Auto-REST & GraphQL, Edge ORM & WebSocket Drivers, Postgres CDC Realtime SSE, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
@@ -56,7 +56,20 @@ flowchart TD
 
 ---
 
-## Feature Matrix (v0.1 – v1.0 Enterprise Platform)
+## Feature Matrix (v0.1 – v2.0 Enterprise & MCP 2026 Platform)
+
+### 0. What's New in v2.0 (MCP 2026, GraphQL, CDC & Enterprise Governance)
+- **MCP 2026 OAuth 2.1 Resource Server (`RFC 9728` + `RFC 8707`):** `GET /.well-known/oauth-protected-resource`, RFC 9728 `WWW-Authenticate` discovery headers, and strict `aud` resource-indicator binding (`--aud` on `token mint`).
+- **Full MCP 2026 Primitives (`2026-07-28`):** `resources/list`, `resources/templates/list`, `resources/read` (`cloudsql://schema/{table}`, `cloudsql://metrics/{name}`, `cloudsql://plans/regressions`), curated DBA/analyst `prompts/*`, durable asynchronous **`tasks/*`** (`tasks/create`, `tasks/get`, `tasks/list`, `tasks/cancel`), stateless `Mcp-Method`/`Mcp-Name` headers, and **ChatOps / MCP Elicitation** approval cards (`GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback`).
+- **Auto-Generated GraphQL Endpoint (`POST /v1/graphql`):** Schema-driven queries, Relay cursor connections, DataLoader-style batched FK joins (zero N+1), introspection, depth/complexity caps, and mutations over allowlisted `rest.entities` with RLS & conditional DDM.
+- **Live Postgres `LISTEN/NOTIFY` & WAL CDC Bridge:** Streams normalized DB row changes into tenant-scoped SSE subscribers, HTTP CDC webhooks, and Google Cloud Pub/Sub REST topics (`internal/realtime/cdc.go`).
+- **Live Schema Codegen (`cloudsql-edge codegen --from-live --lang ts|drizzle|python|openapi`):** Generates Drizzle `pgTable` schemas, Python `TypedDict` models, TypeScript interfaces, and per-entity OpenAPI 3.1 docs.
+- **Built-In NL2SQL & Security Red-Team Eval CLI (`cloudsql-edge eval --suite ...`):** Declarative YAML CI test harness verifying execution accuracy, RLS tenant isolation (`OR 1=1` red-teaming), conditional PII masking, and guardrail compliance (`examples/evals/cloudsql-eval-suite.yaml`).
+- **Role/Claim-Conditional Dynamic Data Masking (DDM):** Add `when:` ABAC expressions directly on `guardrails.pii.columns` (e.g., `billing_admin` sees raw email while `support_l1` and MCP agents see masked email).
+- **EXPLAIN Plan Regression & Drift Monitor (`GET /v1/plans/regressions`):** Detects cost spikes and `Index Scan` → `Seq Scan` regressions per SQL fingerprint, integrated with `/v1/advisors`, MCP resources, and `cloudsql-edge gate --baseline plans.json`.
+- **Per-Tenant Concurrency Bulkheads & Load Shedding:** Caps `max_concurrent_per_tenant` / `max_global_inflight` with `503 BULKHEAD_EXHAUSTED` + `Retry-After` and Prometheus `cloudsql_edge_bulkhead_rejected_total`.
+- **Turnkey OTLP/HTTP Trace Exporter & Batched BigQuery Audit Sink:** Zero-dep OTLP JSON span export (`OTEL_EXPORTER_OTLP_ENDPOINT`) + batched BigQuery `tabledata.insertAll` streaming (`audit.bigquery_table`).
+- **Governed PostgreSQL v3 Wire-Listener (`--pg-wire-listen :5432`):** Legacy `psql`, Metabase, Tableau, and JDBC clients transparently inherit Cloud SQL Edge auth, RLS `SET LOCAL`, ABAC change windows, quotas, conditional DDM, and immutable audit logs.
 
 ### 1. Core Serverless Data API & Drivers
 - **Multi-Protocol HTTP API:** `POST /v1/query`, `POST /v1/query/stream` (NDJSON), `POST /v1/batch` (atomic single-TX default), pinned HTTP transactions (`POST /v1/tx/{begin,id/query,id/commit,id/rollback}`), and binary WebSocket wire tunnel (`GET /v1/ws`).
@@ -102,10 +115,16 @@ TOKEN=$(./bin/cloudsql-edge token mint \
   --attr tenant_id=acme)
 ```
 
-### 3. PR SQL Regression Gate (CLI & GitHub Action)
+### 3. PR SQL Regression Gate & NL2SQL Security Eval CLI
 ```bash
-# Local CLI check
+# Static SQL lint + optional EXPLAIN plan regression baseline check
 ./bin/cloudsql-edge gate --files "migrations/*.sql" --dialect postgres --fail-on error --markdown
+
+# Run NL2SQL accuracy, RLS tenant-isolation red-team, and conditional DDM evals
+./bin/cloudsql-edge eval --suite examples/evals/cloudsql-eval-suite.yaml --markdown
+
+# Live schema codegen for Drizzle ORM, Python TypedDict, TypeScript, or OpenAPI 3.1
+./bin/cloudsql-edge codegen --from-live --engine mock --lang drizzle
 ```
 ```yaml
 # In .github/workflows/sql-gate.yml

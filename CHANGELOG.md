@@ -2,6 +2,21 @@
 
 All notable changes to `cloudsql-edge` are documented in this file.
 
+## [2.0.0] — MCP 2026, Auto-GraphQL, Live Postgres CDC, Eval Harness & Governed PG Wire
+
+### Added
+- **MCP 2026 OAuth 2.1 Resource Server (`RFC 9728` + `RFC 8707`):** `GET /.well-known/oauth-protected-resource`, `WWW-Authenticate` discovery headers on `401`, and strict `aud` validation (`--aud` on `token mint`).
+- **Full MCP 2026 Primitives (`2026-07-28`):** `resources/list`, `resources/templates/list`, `resources/read`, curated DBA/analyst `prompts/list` & `prompts/get`, durable async `tasks/create|get|list|cancel`, stateless `Mcp-Method`/`Mcp-Name` headers, and Slack/GitHub/MCP Elicitation approval cards (`GET /v1/approvals/{id}/card`, `POST /v1/approvals/callback`).
+- **Live Postgres `LISTEN/NOTIFY` & CDC Bridge:** Fans out normalized row changes to tenant-scoped SSE subscribers, HTTP webhooks, and Google Cloud Pub/Sub REST topics (`internal/realtime/cdc.go`).
+- **Auto-Generated GraphQL Endpoint (`POST /v1/graphql`):** Zero-dep parser, depth/complexity limits, introspection, Relay cursor connections, FK-batched DataLoader joins, and RLS/DDM-protected mutations (`internal/graphql/engine.go`).
+- **Live Schema Codegen:** `cloudsql-edge codegen --from-live --lang ts|drizzle|python|openapi`.
+- **NL2SQL & Security Red-Team Eval Harness:** `cloudsql-edge eval --suite ...` (`internal/evals/runner.go`, `examples/evals/cloudsql-eval-suite.yaml`).
+- **Role/Claim-Conditional Dynamic Data Masking (DDM):** `when:` expressions on `guardrails.pii.columns`.
+- **EXPLAIN Plan Regression & Drift Monitor:** `GET /v1/plans/regressions`, advisor integration, MCP resource `cloudsql://plans/regressions`, and `cloudsql-edge gate --baseline plans.json`.
+- **Per-Tenant Concurrency Bulkheads & Load Shedding:** `503 BULKHEAD_EXHAUSTED` + `Retry-After` + Prometheus counter.
+- **OTLP/HTTP JSON Trace Exporter & Batched BigQuery Audit Sink:** Zero-dep `OTLPHTTPSpanExporter` (`OTEL_EXPORTER_OTLP_ENDPOINT`) + `BatchedBigQuerySink` (`audit.bigquery_table`).
+- **Governed PostgreSQL v3 Wire-Listener (`--pg-wire-listen :5432`):** Standard Postgres wire access inheriting Auth, RLS, ABAC, Quotas, conditional DDM, and immutable audit logging (`internal/pgwire/server.go`).
+
 ## [1.0.0] — Enterprise & Agentic Platform
 
 ### Added

@@ -1,8 +1,11 @@
-# cloudsql-edge (v1.0)
+# cloudsql-edge (v2.0)
 
-> Enterprise Serverless HTTP Data API, Auto-REST CRUD, Realtime SSE, Interactive Transactions, WebSocket Wire Tunnel, and Agentic MCP Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).
+> Enterprise Serverless HTTP Data API, Auto-REST & Auto-GraphQL, Postgres CDC Realtime SSE, Interactive Transactions, WebSocket Wire Tunnel, Governed PG Wire Proxy, and MCP 2026 Control Plane for Google Cloud SQL (PostgreSQL, MySQL & SQL Server).
 
-## Enterprise & Agentic Highlights (v0.1 – v1.0)
+## Enterprise & Agentic Highlights (v0.1 – v2.0)
+- **MCP 2026 Protocol Leadership (`2026-07-28`)**: OAuth 2.1 Protected Resource Metadata (`/.well-known/oauth-protected-resource`, RFC 9728 + RFC 8707 `aud`), `resources/*` (`cloudsql://schema/{table}`, `cloudsql://metrics/{name}`, `cloudsql://plans/regressions`), curated DBA `prompts/*`, async `tasks/*` (`tasks/create|get|list|cancel`), stateless `Mcp-Method`/`Mcp-Name` headers, and Slack/GitHub/MCP Elicitation approval cards.
+- **Auto-GraphQL, Live Postgres CDC & Governed PG Wire Proxy**: `POST /v1/graphql` (Relay connections + batched FK joins), live Postgres `LISTEN/NOTIFY` → SSE/webhook/PubSub bridge, and `--pg-wire-listen :5432` for governed `psql`/BI access.
+- **Conditional Dynamic Data Masking, EXPLAIN Plan Drift, Bulkheads & Eval CLI**: Role-aware `when:` rules on `guardrails.pii.columns`, `GET /v1/plans/regressions`, per-tenant concurrency bulkheads (`503 BULKHEAD_EXHAUSTED`), OTLP/HTTP trace export + batched BigQuery audit sink, `cloudsql-edge codegen --from-live --lang ts|drizzle|python|openapi`, and `cloudsql-edge eval --suite ...`.
 - **Zero-Trust Multi-Tenant RLS (`SET LOCAL`) & Multi-DB Routing**: Verified JWT `attrs` injected per-transaction via `set_config($1, $2, true)`, server-injected MCP/Metric claims (`source: "claim.tenant_id"`), and `allowed_databases` multi-instance routing across Postgres, MySQL, and SQL Server.
 - **Policy-as-Code ABAC, Cost Gate & Cumulative Quotas**: Declarative change-window rules, pre-flight `EXPLAIN` cost breaker (`422 QUERY_COST_EXCEEDED`), static SQL linter, unfiltered-write blocker, and sliding-window DB cost/row quotas (`429 AGENT_QUOTA_EXCEEDED`).
 - **Dry-Run Sandbox, 2-Phase Approvals, 1-Click Revert & PITR Sandboxes**: Preview writes inside `BEGIN ... ROLLBACK`, persist approvals in `_cloudsql_edge_approvals` with HMAC-SHA256 `approval_token`, revert committed writes via `POST /v1/approvals/{id}/revert`, or spin up TTL-bounded ephemeral Cloud SQL PITR clones (`POST /v1/sandboxes`).
@@ -15,6 +18,10 @@
 ## Key Endpoints
 - `POST /v1/query`, `POST /v1/query/stream` (NDJSON), `POST /v1/batch`, `POST /v1/tx/{begin,id/query,id/commit,id/rollback}`
 - `GET|POST /v1/rest/{entity}`, `GET|PATCH|DELETE /v1/rest/{entity}/{id}` — Auto-generated allowlisted REST CRUD
+- `POST /v1/graphql` — Auto-generated GraphQL (Relay connections, batched FK joins, introspection, mutations)
+- `GET /.well-known/oauth-protected-resource` — MCP 2026 RFC 9728 OAuth 2.1 metadata
+- `GET /v1/plans/regressions` — EXPLAIN baseline plan drift & regression alerts
+- `GET /v1/approvals/{id}/card?format=slack|github|elicitation`, `POST /v1/approvals/callback` — ChatOps & MCP Elicitation approvals
 - `GET /v1/events?channel=...`, `POST /v1/events/publish` — Tenant-scoped Realtime SSE push
 - `GET /v1/schema/search?q=...&neighbors=true`, `GET /v1/schema`, `GET /v1/schema/{table}`, `POST /v1/sql/lint`
 - `POST /v1/vector/search` — `{ collection, query_text? | embedding?, hybrid_query?, filter?, top_k? }`

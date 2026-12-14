@@ -1,6 +1,6 @@
 {
   "name": "@cloudsql/drizzle",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Drop-in Drizzle ORM HTTP driver for Google Cloud SQL via cloudsql-edge (PostgreSQL & MySQL).",
   "license": "MIT",
   "type": "module",

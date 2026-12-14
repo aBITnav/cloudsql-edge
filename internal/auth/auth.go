@@ -38,12 +38,14 @@ var (
 	ErrExpiredToken       = errors.New("authentication token has expired")
 	ErrTokenNotYetValid   = errors.New("authentication token is not yet valid")
 	ErrUntrustedPrincipal = errors.New("authenticated principal is not authorized")
+	ErrInvalidAudience    = errors.New("token audience/resource indicator does not match this server (RFC 8707)")
 )
 
 // Principal represents an authenticated caller and its effective security guardrails.
 type Principal struct {
-	Subject      string            `json:"sub"`
-	AuthMethod   string            `json:"auth_method"` // "hmac_jwt", "google_oidc", "api_key", "insecure_dev"
+	Subject          string            `json:"sub"`
+	Audience         string            `json:"aud,omitempty"` // RFC 8707 resource indicator / audience
+	AuthMethod       string            `json:"auth_method"`   // "hmac_jwt", "google_oidc", "api_key", "insecure_dev"
 	KeyID        string            `json:"kid,omitempty"`
 	TokenID      string            `json:"jti,omitempty"`
 	Scopes       []string          `json:"scopes"`
@@ -123,9 +125,10 @@ func (p Principal) HasScope(scope string) bool {
 
 // Claims is the JWT payload for cloudsql-edge HS256 scoped edge tokens.
 type Claims struct {
-	Issuer       string            `json:"iss,omitempty"`
-	Subject      string            `json:"sub"`
-	TokenID      string            `json:"jti,omitempty"`
+	Issuer           string            `json:"iss,omitempty"`
+	Subject          string            `json:"sub"`
+	Audience         string            `json:"aud,omitempty"` // RFC 8707 resource indicator / target MCP resource URI
+	TokenID          string            `json:"jti,omitempty"`
 	IssuedAt     int64             `json:"iat"`
 	NotBefore    int64             `json:"nbf,omitempty"`
 	ExpiresAt    int64             `json:"exp"`
@@ -397,10 +400,18 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 	if strings.TrimSpace(claims.Subject) == "" {
 		return Principal{}, ErrInvalidToken
 	}
+	if a.cfg.OAuth21.RequireResourceAudience {
+		expected := strings.TrimRight(strings.TrimSpace(a.cfg.OAuth21.ResourceURL), "/")
+		got := strings.TrimRight(strings.TrimSpace(claims.Audience), "/")
+		if expected != "" && got != expected {
+			return Principal{}, ErrInvalidAudience
+		}
+	}
 
 	return Principal{
-		Subject:      claims.Subject,
-		AuthMethod:   "hmac_jwt",
+		Subject:          claims.Subject,
+		Audience:         claims.Audience,
+		AuthMethod:       "hmac_jwt",
 		KeyID:        matchedKID,
 		TokenID:      claims.TokenID,
 		Scopes:       append([]string(nil), claims.Scopes...),

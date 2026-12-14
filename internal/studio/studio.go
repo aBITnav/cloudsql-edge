@@ -79,6 +79,9 @@ const studioHTML = `<!doctype html>
     <div class="row">
       <input id="restEntity" value="users" placeholder="REST entity" style="width:120px" />
       <button class="secondary" onclick="loadREST()">GET /v1/rest</button>
+      <button class="secondary" onclick="runGraphQL()">GraphQL Query</button>
+      <button class="secondary" onclick="loadPlanRegressions()">Plan Regressions</button>
+      <button class="secondary" onclick="loadOAuthMeta()">OAuth 2.1 Meta</button>
       <input id="sseChannel" value="orders_changed" placeholder="SSE channel" style="width:140px" />
       <button class="secondary" onclick="publishSSE()">Publish SSE Event</button>
     </div>
@@ -159,6 +162,21 @@ const studioHTML = `<!doctype html>
   async function loadREST() {
     const entity = encodeURIComponent(document.getElementById('restEntity').value.trim() || 'users');
     const res = await fetch('/v1/rest/' + entity, { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function runGraphQL() {
+    const res = await fetch('/v1/graphql', {
+      method: 'POST', headers: hdrs(),
+      body: JSON.stringify({ query: '{ users(limit: 5) { id email name active } }' })
+    });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadPlanRegressions() {
+    const res = await fetch('/v1/plans/regressions', { headers: hdrs() });
+    document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
+  }
+  async function loadOAuthMeta() {
+    const res = await fetch('/.well-known/oauth-protected-resource');
     document.getElementById('mcpOut').textContent = JSON.stringify(await res.json(), null, 2);
   }
   async function publishSSE() {

@@ -21,22 +21,33 @@ var (
 	reBearer     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}\b`)
 )
 
-// Redactor enforces column-level PII policies (deny/mask/hash) and content pattern scrubbing.
+type compiledColRule struct {
+	colName string
+	action  string
+	when    string
+}
+
+// Redactor enforces column-level PII policies (deny/mask/hash), conditional Dynamic Data Masking (DDM),
+// and content pattern scrubbing.
 type Redactor struct {
 	cfg      config.PIIConfig
-	colRules map[string]string // lowercase column name -> "deny" | "mask" | "hash"
+	colRules map[string][]compiledColRule // lowercase column name -> ordered conditional policies
 	salt     []byte
 }
 
 // NewRedactor creates a Redactor from config.
 func NewRedactor(cfg config.PIIConfig) *Redactor {
-	rules := make(map[string]string, len(cfg.Columns))
+	rules := make(map[string][]compiledColRule, len(cfg.Columns))
 	for _, c := range cfg.Columns {
 		name := strings.ToLower(strings.TrimSpace(c.Column))
 		if idx := strings.LastIndex(name, "."); idx >= 0 {
 			name = name[idx+1:]
 		}
-		rules[name] = strings.ToLower(strings.TrimSpace(c.Action))
+		rules[name] = append(rules[name], compiledColRule{
+			colName: name,
+			action:  strings.ToLower(strings.TrimSpace(c.Action)),
+			when:    strings.TrimSpace(c.When),
+		})
 	}
 	salt := []byte(cfg.HashSalt)
 	if len(salt) == 0 {
@@ -51,6 +62,15 @@ func NewRedactor(cfg config.PIIConfig) *Redactor {
 
 // RedactResult applies column-level rules and pattern scrubbing in-place and returns the count of redacted cells.
 func (r *Redactor) RedactResult(res *db.QueryResult, isMCP bool) int {
+	ch := "http"
+	if isMCP {
+		ch = "mcp"
+	}
+	return r.RedactResultWithContext(res, isMCP, ABACContext{Channel: ch})
+}
+
+// RedactResultWithContext applies role/claim-conditional Dynamic Data Masking (DDM) policies and pattern scrubbing.
+func (r *Redactor) RedactResultWithContext(res *db.QueryResult, isMCP bool, abacCtx ABACContext) int {
 	if res == nil || !r.cfg.Enabled {
 		return 0
 	}
@@ -64,7 +84,7 @@ func (r *Redactor) RedactResult(res *db.QueryResult, isMCP bool) int {
 	redactedCount := 0
 	colActions := make([]string, len(res.Columns))
 	for i, c := range res.Columns {
-		colActions[i] = r.colRules[strings.ToLower(c.Name)]
+		colActions[i] = r.resolveColAction(strings.ToLower(c.Name), abacCtx)
 	}
 
 	for _, row := range res.Rows {
@@ -96,6 +116,19 @@ func (r *Redactor) RedactResult(res *db.QueryResult, isMCP bool) int {
 	}
 
 	return redactedCount
+}
+
+func (r *Redactor) resolveColAction(lowerCol string, abacCtx ABACContext) string {
+	candidates := r.colRules[lowerCol]
+	for _, rule := range candidates {
+		if rule.when == "" || evalExpr(rule.when, abacCtx) {
+			if rule.action == "allow" || rule.action == "none" {
+				return ""
+			}
+			return rule.action
+		}
+	}
+	return ""
 }
 
 func (r *Redactor) redactValue(colName, action string, val any) (any, bool) {

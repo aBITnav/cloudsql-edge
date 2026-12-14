@@ -21,6 +21,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/cache"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/db"
+	"github.com/aBITnav/cloudsql-edge/internal/graphql"
 	"github.com/aBITnav/cloudsql-edge/internal/guardrails"
 	"github.com/aBITnav/cloudsql-edge/internal/mcp"
 	"github.com/aBITnav/cloudsql-edge/internal/metricslayer"
@@ -49,6 +50,8 @@ type Server struct {
 	schemaIdx    *schema.Index
 	redactor     *guardrails.Redactor
 	quota        *guardrails.QuotaTracker
+	planMonitor  *guardrails.PlanMonitor
+	bulkhead     *BulkheadLimiter
 	approvals    *approvals.Store
 	swrCache     *cache.SWRCache
 	auditLog     *audit.Logger
@@ -56,6 +59,8 @@ type Server struct {
 	metricsCat   *metricslayer.Catalog
 	sandboxMgr   *sandbox.Manager
 	realtime     *realtime.Broker
+	cdcBridge    *realtime.CDCBridge
+	gqlEngine    *graphql.Engine
 	restEntities map[string]config.RESTEntityConfig
 	vecCols      map[string]config.VectorCollectionConfig
 	metrics      *observability.Registry
@@ -92,6 +97,8 @@ func NewServerWithRouter(
 	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
 	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
 	quota := guardrails.NewQuotaTracker(cfg.Guardrails.Quota)
+	planMonitor := guardrails.NewPlanMonitor(cfg.Guardrails.PlanMonitor)
+	bulkhead := NewBulkheadLimiter(cfg.Guardrails.Bulkhead)
 	approvalSecret := cfg.Approvals.SigningSecret
 	if approvalSecret == "" && len(cfg.Auth.SigningKeys) > 0 {
 		approvalSecret = cfg.Auth.SigningKeys[0].Secret
@@ -102,11 +109,18 @@ func NewServerWithRouter(
 	if cfg.Audit.WebhookURL != "" {
 		auditLogger.SetWebhookURL(cfg.Audit.WebhookURL)
 	}
+	if cfg.Audit.BigQueryTable != "" {
+		bqSink := audit.NewBatchedBigQuerySink(cfg.Audit.BigQueryTable, cfg.Audit.BatchSize, cfg.Audit.FlushInterval, "", nil)
+		auditLogger.SetBigQuerySink(bqSink)
+	}
 	embedder := vector.NewEmbedder(cfg.Vector.Embedder)
 	metricsCat := metricslayer.NewCatalog(cfg.MetricsLayer)
 	sandboxMgr := sandbox.NewManager(cfg.Sandbox, nil)
 	rtBroker := realtime.NewBroker(cfg.Realtime)
+	cdcBridge := realtime.NewCDCBridge(cfg.Realtime, rtBroker, nil)
+	gqlEngine := graphql.NewEngine(cfg.GraphQL, cfg.REST, redactor)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)
+	mcpSrv.SetPlanMonitor(planMonitor)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
 
 	vecCols := make(map[string]config.VectorCollectionConfig, len(cfg.Vector.Collections))
@@ -129,6 +143,8 @@ func NewServerWithRouter(
 		schemaIdx:    schemaIdx,
 		redactor:     redactor,
 		quota:        quota,
+		planMonitor:  planMonitor,
+		bulkhead:     bulkhead,
 		approvals:    approvalStore,
 		swrCache:     swrCache,
 		auditLog:     auditLogger,
@@ -136,6 +152,8 @@ func NewServerWithRouter(
 		metricsCat:   metricsCat,
 		sandboxMgr:   sandboxMgr,
 		realtime:     rtBroker,
+		cdcBridge:    cdcBridge,
+		gqlEngine:    gqlEngine,
 		restEntities: restEntities,
 		vecCols:      vecCols,
 		metrics:      metrics,
@@ -152,10 +170,19 @@ func (s *Server) RegisterDatabase(name string, eng db.Engine) {
 	s.router.Register(name, eng)
 }
 
-// Close releases transaction and sandbox reaper resources cleanly during graceful shutdown.
+// Close releases transaction, sandbox, CDC bridge, and audit sink resources cleanly during graceful shutdown.
 func (s *Server) Close(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.txMgr.Close(ctx)
 	s.sandboxMgr.Close()
+	if s.cdcBridge != nil {
+		s.cdcBridge.Stop()
+	}
+	if s.auditLog != nil {
+		_ = s.auditLog.Close(ctx)
+	}
 }
 
 // Handler returns the root http.Handler with recovery, CORS, security headers, tracing, and logging.
@@ -168,6 +195,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
 	if s.cfg.Server.EnableOpenAPI {
 		s.mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
 	}
@@ -210,12 +239,22 @@ func (s *Server) registerRoutes() {
 	// F8: Regional SWR Cache tag invalidation
 	s.mux.Handle("POST /v1/cache/invalidate", s.requireAuth(auth.ScopeQueryWrite, s.handleCacheInvalidate))
 
-	// F2: 2-Phase Human-in-the-Loop Approvals API + 1-Click Revert
+	// F2: 2-Phase Human-in-the-Loop Approvals API + 1-Click Revert + ChatOps / Elicitation Cards
 	if s.cfg.Approvals.Enabled {
 		s.mux.Handle("GET /v1/approvals", s.requireAuth(auth.ScopeApprove, s.handleApprovalsList))
+		s.mux.Handle("GET /v1/approvals/{id}/card", s.requireAuth(auth.ScopeApprove, s.handleApprovalCard))
+		s.mux.Handle("POST /v1/approvals/callback", s.requireAuth(auth.ScopeApprove, s.handleApprovalCallback))
 		s.mux.Handle("POST /v1/approvals/{id}/approve", s.requireAuth(auth.ScopeApprove, s.handleApprovalApprove))
 		s.mux.Handle("POST /v1/approvals/{id}/reject", s.requireAuth(auth.ScopeApprove, s.handleApprovalReject))
 		s.mux.Handle("POST /v1/approvals/{id}/revert", s.requireAuth(auth.ScopeApprove, s.handleApprovalRevert))
+	}
+
+	// EXPLAIN Plan Regression Monitor
+	s.mux.Handle("GET /v1/plans/regressions", s.requireAuth(auth.ScopeQueryRead, s.handlePlanRegressions))
+
+	// Auto-Generated GraphQL Endpoint
+	if s.cfg.GraphQL.Enabled {
+		s.mux.Handle("POST /v1/graphql", s.requireAuth(auth.ScopeQueryRead, s.handleGraphQL))
 	}
 
 	// Ephemeral Cloud SQL PITR Sandboxes
@@ -470,11 +509,23 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Per-tenant connection bulkhead & adaptive load shedding
+	tenantKey, _ := principal.ClaimValue("tenant_id")
+	releaseBulkhead, bhErr := s.bulkhead.Acquire(tenantKey)
+	if bhErr != nil {
+		s.metrics.ObserveBulkheadRejected()
+		w.Header().Set("Retry-After", strconv.Itoa(s.bulkhead.RetryAfterSeconds()))
+		s.writeError(w, r, http.StatusServiceUnavailable, "BULKHEAD_EXHAUSTED", bhErr.Error(), "Reduce concurrent in-flight queries for this tenant or retry after Retry-After seconds.", true, "")
+		return
+	}
+	defer releaseBulkhead()
+
 	timeout := s.effectiveTimeout(principal, req.TimeoutMS)
 	qCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
 	maxRows := s.effectiveMaxRows(principal, req.MaxRows)
+	ddmCtx := guardrails.ABACContext{Principal: principal, Kind: analysis.Kind, Database: dbName, Channel: "http"}
 
 	// F2: Transactional Dry-Run Sandbox
 	if req.DryRun {
@@ -490,7 +541,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.metrics.ObserveDryRun()
-		redacted := s.redactor.RedactResult(res, false)
+		redacted := s.redactor.RedactResultWithContext(res, false, ddmCtx)
 		if redacted > 0 {
 			s.metrics.ObservePIIRedacted(redacted)
 		}
@@ -499,7 +550,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// F4: Pre-flight EXPLAIN Cost Gate + Cumulative Agent Cost Quota
+	// F4: Pre-flight EXPLAIN Cost Gate + EXPLAIN Plan Regression Monitor + Cumulative Agent Cost Quota
 	if analysis.Kind == guardrails.KindRead {
 		est, costErr := guardrails.CheckQueryCost(qCtx, engine, s.cfg.Guardrails.CostGate, req.SQL, req.Params, sessionVars, false)
 		if costErr != nil {
@@ -507,6 +558,14 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", costErr.Code, 0, 0, 0, 0, false, "")
 			s.writeError(w, r, http.StatusUnprocessableEntity, costErr.Code, costErr.Message, costErr.Hint, false, "")
 			return
+		}
+		if s.cfg.Guardrails.PlanMonitor.Enabled && est.TotalCost > 0 {
+			fp := audit.FingerprintSQL(req.SQL)
+			hasSeq := est.HasLargeSeqScan || len(est.SeqScanRelations) > 0
+			if reg := s.planMonitor.Observe(audit.FingerprintHash(fp), fp, est.TotalCost, est.PlanRows, hasSeq, ""); reg != nil {
+				w.Header().Set("X-CloudSQL-Plan-Regression", reg.Severity)
+				s.recordAudit(r, principal, "plan_monitor", "plan_regression", req.SQL, "", "warn", "PLAN_REGRESSION", 0, 0, 0, 0, false, "")
+			}
 		}
 		if qErr := s.quota.CheckAndConsumeCost(principal.Subject, est.TotalCost); qErr != nil {
 			s.recordAudit(r, principal, "http", "query", req.SQL, "", "blocked", qErr.Code, 0, 0, 0, 0, false, "")
@@ -582,7 +641,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		s.swrCache.InvalidateTags(req.InvalidateTags)
 	}
 
-	redacted := s.redactor.RedactResult(res, false)
+	redacted := s.redactor.RedactResultWithContext(res, false, ddmCtx)
 	if redacted > 0 {
 		s.metrics.ObservePIIRedacted(redacted)
 	}
@@ -639,7 +698,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	redacted := s.redactor.RedactResult(res, false)
+	redacted := s.redactor.RedactResultWithContext(res, false, guardrails.ABACContext{Principal: principal, Channel: "stream"})
 	if redacted > 0 {
 		s.metrics.ObservePIIRedacted(redacted)
 	}
@@ -735,15 +794,23 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		"sql_linter":         true,
 		"audit_telemetry":    s.cfg.Audit.Enabled,
 		"realtime_sse":       s.cfg.Realtime.Enabled,
+		"postgres_cdc":       s.cfg.Realtime.PostgresListen,
 		"rest_crud_enabled":  s.cfg.REST.Enabled,
+		"graphql_enabled":    s.cfg.GraphQL.Enabled,
+		"pgwire_enabled":     s.cfg.PGWire.Enabled,
+		"bulkhead_enabled":   s.cfg.Guardrails.Bulkhead.Enabled,
+		"plan_monitor":       s.cfg.Guardrails.PlanMonitor.Enabled,
+		"oauth21_metadata":   s.cfg.Auth.OAuth21.Enabled || true,
 		"semantic_metrics":   len(s.cfg.MetricsLayer.Metrics),
 		"sandbox_pitr":       s.cfg.Sandbox.Enabled,
 		"server_embedder":    s.embedder != nil,
 		"vector_collections": vecNames,
 		"mcp_enabled":        s.cfg.MCP.Enabled,
+		"mcp_protocol":       mcp.ProtocolVersion,
 		"ws_tunnel_enabled":  s.cfg.WebSocket.Enabled,
 		"tx_enabled":         s.cfg.Tx.Enabled,
 		"otel_tracing":       s.cfg.Tracing.Enabled,
+		"otlp_export":        s.cfg.Tracing.OTLPEndpoint != "",
 	})
 }
 
@@ -1193,8 +1260,9 @@ func (s *Server) handleAdvisors(w http.ResponseWriter, r *http.Request) {
 	}
 	slow, slowErr := s.engine.SlowQueries(ctx, limit)
 	resp := map[string]any{
-		"dialect":  s.engine.Dialect(),
-		"findings": findings,
+		"dialect":          s.engine.Dialect(),
+		"findings":         findings,
+		"plan_regressions": s.planMonitor.Regressions(),
 	}
 	if slowErr == nil {
 		resp["slow_queries"] = slow
@@ -1387,6 +1455,17 @@ func (s *Server) requireAuth(requiredScope string, next http.HandlerFunc) http.H
 			} else if errors.Is(err, auth.ErrUntrustedPrincipal) {
 				code = "UNTRUSTED_PRINCIPAL"
 				hint = "Add the principal's service account email or domain to auth.oidc.allowed_emails/allowed_domains."
+			} else if errors.Is(err, auth.ErrInvalidAudience) {
+				code = "INVALID_AUDIENCE"
+				hint = "Token audience/resource indicator must match auth.oauth21.resource_url (RFC 8707)."
+			}
+			// RFC 9728 OAuth 2.1 Protected Resource Metadata discovery header for MCP 2026 clients.
+			base := strings.TrimRight(s.cfg.Server.PublicBaseURL, "/")
+			if base == "" && r.Host != "" {
+				base = "http://" + r.Host
+			}
+			if base != "" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="cloudsql-edge", resource_metadata="%s/.well-known/oauth-protected-resource"`, base))
 			}
 			s.writeError(w, r, http.StatusUnauthorized, code, err.Error(), hint, false, "")
 			return

@@ -19,6 +19,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/db"
 	"github.com/aBITnav/cloudsql-edge/internal/httpapi"
 	"github.com/aBITnav/cloudsql-edge/internal/observability"
+	"github.com/aBITnav/cloudsql-edge/internal/pgwire"
 	"github.com/aBITnav/cloudsql-edge/internal/version"
 )
 
@@ -63,6 +64,8 @@ func run(args []string) error {
 		return runInit(args[1:])
 	case "gate":
 		return runGate(args[1:])
+	case "eval":
+		return runEval(args[1:])
 	case "validate-config":
 		return runValidateConfig(args[1:])
 	case "version", "--version", "-v":
@@ -87,6 +90,7 @@ func runServe(args []string) error {
 	engineOverride := fs.String("engine", "", "Override database engine (postgres, mysql, sqlserver, mock)")
 	insecureDev := fs.Bool("allow-insecure-dev", false, "Allow unauthenticated local dev access (non-production only)")
 	enableStudio := fs.Bool("studio", false, "Enable embedded /studio browser UI (non-production only)")
+	pgWireListen := fs.String("pg-wire-listen", "", "Optional governed PostgreSQL v3 wire listener address (e.g. :5432)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,6 +113,10 @@ func runServe(args []string) error {
 			if *addrOverride != "" {
 				cfg.Server.Addr = *addrOverride
 			}
+			if *pgWireListen != "" {
+				cfg.PGWire.Enabled = true
+				cfg.PGWire.Addr = *pgWireListen
+			}
 			if vErr := cfg.Validate(); vErr != nil {
 				return vErr
 			}
@@ -129,6 +137,10 @@ func runServe(args []string) error {
 		if *enableStudio {
 			cfg.Server.EnableStudio = true
 		}
+		if *pgWireListen != "" {
+			cfg.PGWire.Enabled = true
+			cfg.PGWire.Addr = *pgWireListen
+		}
 		if err := cfg.Validate(); err != nil {
 			return err
 		}
@@ -140,7 +152,7 @@ func runServe(args []string) error {
 	}
 	var shutdownTracing func(context.Context) error
 	if cfg.Tracing.Enabled {
-		shutdownTracing = observability.InitTracing(cfg.Tracing.ServiceName)
+		shutdownTracing = observability.InitTracingWithConfig(cfg.Tracing, nil)
 	}
 
 	authenticator, err := auth.NewAuthenticator(cfg.Auth, nil)
@@ -157,6 +169,19 @@ func runServe(args []string) error {
 	engine, _ := router.Resolve("default")
 
 	apiServer := httpapi.NewServerWithRouter(cfg, router, authenticator, logger)
+
+	// Optional governed PostgreSQL v3 wire listener (--pg-wire-listen / pgwire.enabled)
+	pgWireCtx, cancelPGWire := context.WithCancel(rootCtx)
+	defer cancelPGWire()
+	if cfg.PGWire.Enabled && strings.TrimSpace(cfg.PGWire.Addr) != "" {
+		wireSrv := pgwire.NewServer(cfg, router, authenticator, apiServer.Redactor(), apiServer.Quota(), apiServer.AuditLog(), logger)
+		go func() {
+			if err := wireSrv.ListenAndServe(pgWireCtx, cfg.PGWire.Addr); err != nil {
+				logger.Error("pgwire listener error", "error", err)
+			}
+		}()
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.Addr,
 		Handler:           apiServer.Handler(),
@@ -196,6 +221,7 @@ func runServe(args []string) error {
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
 	defer cancel()
+	cancelPGWire()
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		logger.Error("http shutdown error", "error", err)
 	}
@@ -217,6 +243,7 @@ func runToken(args []string) error {
 		secret := fs.String("secret", os.Getenv("CLOUDSQL_EDGE_SIGNING_SECRET"), "HMAC-SHA256 signing secret (>=32 chars)")
 		kid := fs.String("kid", "k1", "Signing key ID")
 		issuer := fs.String("issuer", "cloudsql-edge", "Token issuer (iss)")
+		audience := fs.String("aud", "", "Optional RFC 8707 resource indicator / audience URI (aud)")
 		sub := fs.String("sub", "edge-worker", "Subject identifier (sub)")
 		scopesCSV := fs.String("scopes", "query:read,query:write,tx,mcp", "Comma-separated scopes")
 		ttl := fs.Duration("ttl", 24*time.Hour, "Token lifetime (e.g. 1h, 24h, 720h)")
@@ -256,6 +283,7 @@ func runToken(args []string) error {
 		claims := auth.Claims{
 			Issuer:           *issuer,
 			Subject:          *sub,
+			Audience:         *audience,
 			IssuedAt:         now.Unix(),
 			ExpiresAt:        now.Add(*ttl).Unix(),
 			Scopes:           scopes,
@@ -354,12 +382,13 @@ func printUsage() {
 	fmt.Print(`cloudsql-edge — Enterprise Serverless HTTP Data API & Agentic MCP Control Plane for Google Cloud SQL
 
 Usage:
-  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|sqlserver|mock] [--allow-insecure-dev] [--studio]
-  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--scopes ...] [--attr tenant_id=acme] [--allowed-db default,analytics] [--read-only] [--ttl 24h] [--json]
+  cloudsql-edge serve [--config path] [--addr :8080] [--engine postgres|mysql|sqlserver|mock] [--pg-wire-listen :5432] [--allow-insecure-dev] [--studio]
+  cloudsql-edge token mint --secret <32+ chars> --sub <name> [--aud <resource-url>] [--scopes ...] [--attr tenant_id=acme] [--allowed-db default,analytics] [--read-only] [--ttl 24h] [--json]
   cloudsql-edge token verify --secret <32+ chars> --token <jwt>
-  cloudsql-edge codegen --config <yaml> [--out src/cloudsql-rpc.ts]
+  cloudsql-edge codegen [--config <yaml>] [--from-live] [--engine mock] [--lang ts|drizzle|python|openapi] [--out path]
   cloudsql-edge init --client <antigravity|cursor|claude|gemini-cli> --url <gateway-url> [--secret <32+ chars>] [--out-dir .]
-  cloudsql-edge gate --files <glob> [--dialect postgres|mysql|sqlserver] [--fail-on error|warn] [--markdown]
+  cloudsql-edge gate --files <glob> [--dialect postgres|mysql|sqlserver] [--baseline plans.json] [--fail-on error|warn] [--markdown]
+  cloudsql-edge eval --suite <evals.yaml> [--config <yaml>] [--json|--markdown]
   cloudsql-edge validate-config --config <path>
   cloudsql-edge version
 `)
