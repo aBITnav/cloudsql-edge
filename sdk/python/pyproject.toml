@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cloudsql-edge"
-version = "0.2.0"
+version = "1.0.0"
 description = "Zero-dependency Python client & Google ADK / LangGraph MCP toolset loader for cloudsql-edge."
 readme = "README.md"
 license = { text = "MIT" }

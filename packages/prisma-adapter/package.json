@@ -1,6 +1,6 @@
 {
   "name": "@cloudsql/prisma-adapter",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Prisma Driver Adapter for Google Cloud SQL over serverless HTTPS via cloudsql-edge.",
   "license": "MIT",
   "type": "module",

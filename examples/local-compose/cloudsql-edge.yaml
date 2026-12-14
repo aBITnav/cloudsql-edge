@@ -1,0 +1,80 @@
+environment: development
+
+server:
+  addr: ":8080"
+  enable_openapi: true
+  enable_llms_txt: true
+  enable_schema_api: true
+  enable_studio: true
+
+database:
+  engine: postgres
+  direct_dsn: "${CLOUDSQL_DIRECT_DSN}"
+  iam_auth: false
+  query_exec_mode: exec
+  rls:
+    enabled: true
+    session_vars:
+      app.current_tenant: "${claim.tenant_id}"
+
+auth:
+  issuer: "cloudsql-edge"
+  allow_insecure_dev: true
+  signing_keys:
+    - key_id: "k1"
+      secret: "${CLOUDSQL_EDGE_SIGNING_SECRET}"
+
+cache:
+  enabled: true
+  backend: redis
+  redis_addr: "redis:6379"
+  default_ttl: 10s
+  default_swr: 60s
+
+vector:
+  enabled: true
+  embedder:
+    provider: mock
+  collections:
+    - name: "knowledge_base"
+      table: "public.documents"
+      id_column: "id"
+      content_column: "content"
+      embedding_column: "embedding"
+      fts_column: "fts_tsv"
+      metadata_columns: ["category"]
+      dimensions: 3
+
+metrics_layer:
+  enabled: true
+  metrics:
+    - name: "active_tenant_users"
+      description: "Active users in the caller's tenant"
+      sql: "SELECT COUNT(*) AS active_users FROM users WHERE active = true"
+
+realtime:
+  enabled: true
+  allowed_channels: ["orders_changed", "approvals"]
+
+rest:
+  enabled: true
+  entities:
+    - name: "users"
+      table: "users"
+      primary_key: "id"
+      columns: ["id", "email", "name", "active", "role"]
+      writable_fields: ["name", "active"]
+      allow_methods: ["GET", "POST", "PATCH", "DELETE"]
+
+tracing:
+  enabled: true
+  service_name: "cloudsql-edge-local"
+
+mcp:
+  enabled: true
+  enable_schema_tools: true
+  enable_explain_tool: true
+  enable_dry_run_tool: true
+  enable_advisor_tools: true
+  enable_vector_tool: true
+  compact_output: true

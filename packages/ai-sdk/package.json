@@ -1,6 +1,6 @@
 {
   "name": "@cloudsql/ai-sdk",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Vercel AI SDK toolset adapter for cloudsql-edge MCP & declarative Cloud SQL tools.",
   "license": "MIT",
   "type": "module",

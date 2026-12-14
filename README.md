@@ -156,13 +156,16 @@ tools = load_agent_tools(client)  # Ready for Google ADK / LangGraph agents!
 
 ---
 
-## Deployment & Companion Projects
+## Deployment, Governance & Examples
 
+- **Local Real-DB Stack (Postgres 16 + `pgvector` + Valkey Redis + `cloudsql-edge`):** [`docker-compose.yml`](docker-compose.yml) (`docker compose up --build`)
+- **Runnable Examples:** [`examples/cloudflare-worker-drizzle/`](examples/cloudflare-worker-drizzle/index.ts), [`examples/vercel-edge-pg-ws/`](examples/vercel-edge-pg-ws/route.ts), [`examples/google-adk-python/`](examples/google-adk-python/agent.py)
 - **Terraform (Cloud Run v2 + Direct VPC Egress + Secret Manager + Least-Privilege IAM):** [`deploy/terraform/`](deploy/terraform/main.tf)
 - **Cloud Run YAML:** [`deploy/cloudrun/service.yaml`](deploy/cloudrun/service.yaml)
-- **GitHub Action (PR SQL Gate):** [`action.yml`](action.yml)
+- **GitHub Action (PR SQL Gate):** [`action.yml`](action.yml) & CI template [`deploy/ci/github-actions-ci.yml`](deploy/ci/github-actions-ci.yml)
 - **Reference Config:** [`cloudsql-edge.example.yaml`](cloudsql-edge.example.yaml)
 - **Agent Docs:** [`AGENTS.md`](AGENTS.md) & [`llms.txt`](llms.txt)
+- **Governance:** [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **Companion Projects:** [`csql`](https://github.com/aBITnav/csql) (Go CLI + backup-verified migrations) & [`cloud-sql-rust-connector`](https://github.com/aBITnav/cloud-sql-rust-connector) (native async Rust mTLS + IAM crate).
 
 ## License
