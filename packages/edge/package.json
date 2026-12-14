@@ -1,0 +1,35 @@
+{
+  "name": "@cloudsql/edge",
+  "version": "0.1.0",
+  "description": "Zero-dependency serverless HTTP, Transaction, WebSocket, and MCP client for Google Cloud SQL (Cloudflare Workers, Vercel Edge, Deno, Bun, Node 18+).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  },
+  "keywords": [
+    "google-cloud",
+    "cloud-sql",
+    "serverless",
+    "edge",
+    "cloudflare-workers",
+    "vercel-edge",
+    "postgres",
+    "mysql",
+    "mcp"
+  ]
+}

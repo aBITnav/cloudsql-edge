@@ -1,0 +1,80 @@
+# cloudsql-edge
+
+> Enterprise-ready, open-source serverless HTTP Data API, Interactive Transaction engine, WebSocket wire tunnel, and native MCP server for Google Cloud SQL (PostgreSQL & MySQL).
+
+## Quick Integration (TypeScript / Cloudflare Workers / Vercel Edge / Deno / Bun)
+
+```ts
+import { createClient, sql } from "@cloudsql/edge";
+
+const client = createClient({
+  url: process.env.CLOUDSQL_EDGE_URL!,
+  token: process.env.CLOUDSQL_EDGE_TOKEN!, // HS256 scoped edge JWT, Google OIDC ID token, or API key
+});
+
+// Safe parameterized query (automatically routes reads to read replica when configured)
+const { rows } = await client.query<{ id: number; email: string }>(
+  sql`SELECT id, email FROM users WHERE active = ${true}`,
+);
+
+// Atomic multi-statement batch
+await client.batch([
+  sql`UPDATE accounts SET balance = balance - ${100} WHERE id = ${1}`,
+  sql`UPDATE accounts SET balance = balance + ${100} WHERE id = ${2}`,
+]);
+
+// Pinned interactive HTTP transaction (auto-commit / auto-rollback)
+await client.transaction(async (tx) => {
+  const user = await tx.query(sql`INSERT INTO users (email, name) VALUES (${"a@b.com"}, ${"Alice"}) RETURNING id`);
+  await tx.query(sql`INSERT INTO audit_log (user_id) VALUES (${user.rows?.[0]?.id})`);
+});
+```
+
+## Drizzle ORM (`@cloudsql/drizzle`)
+
+```ts
+import { createClient } from "@cloudsql/edge";
+import { drizzle } from "@cloudsql/drizzle";
+import { eq } from "drizzle-orm";
+
+const db = drizzle(createClient({ url: env.CLOUDSQL_EDGE_URL, token: env.CLOUDSQL_EDGE_TOKEN }));
+const activeUsers = await db.select().from(users).where(eq(users.active, true));
+```
+
+## Prisma Driver Adapter (`@cloudsql/prisma-adapter`)
+
+```ts
+import { PrismaClient } from "@prisma/client";
+import { PrismaCloudSQLEdge } from "@cloudsql/prisma-adapter";
+
+const adapter = new PrismaCloudSQLEdge({ url: env.CLOUDSQL_EDGE_URL, token: env.CLOUDSQL_EDGE_TOKEN });
+const prisma = new PrismaClient({ adapter });
+```
+
+## Native MCP Endpoint (`POST /mcp`, Streamable HTTP JSON-RPC 2.0)
+
+Authenticate with `Authorization: Bearer <token>` (requires `mcp` scope).
+Built-in safe read-only tools:
+- `cloudsql_schema_overview`: list schemas, tables, and estimated row counts.
+- `cloudsql_describe_table`: inspect columns, types, nullability, defaults, and primary keys.
+- `cloudsql_explain_query`: run safe `EXPLAIN (FORMAT JSON)` without `ANALYZE`.
+- `cloudsql_query_readonly`: optional opt-in read-only parameterized SQL tool.
+- Custom declarative tools configured under `mcp.tools` in `cloudsql-edge.yaml`.
+- Resource URI: `cloudsql://schema/overview`.
+
+## HTTP API Reference
+
+- `POST /v1/query` — `{ sql, params?, row_format?: "object"|"array", mode?: "auto"|"read"|"write", max_rows?, timeout_ms? }`
+- `POST /v1/batch` — `{ atomic?: true, read_only?: false, isolation?, row_format?, statements: [{ sql, params? }] }`
+- `POST /v1/tx/begin` -> `{ tx_id, read_only, expires_at }`
+- `POST /v1/tx/{id}/query`, `POST /v1/tx/{id}/commit`, `POST /v1/tx/{id}/rollback`
+- `GET /v1/schema`, `GET /v1/schema/{table}` — read-only schema introspection
+- `GET /v1/ws` — binary WebSocket wire tunnel (`Sec-WebSocket-Protocol: cloudsql-edge.v1, bearer.<token>`)
+- `GET /openapi.json` — live OpenAPI 3.1.0 schema
+- `GET /llms.txt` — live instance capabilities guide
+- `GET /healthz`, `GET /readyz`, `GET /metrics` — probes & Prometheus metrics
+
+## Error Envelope
+
+All errors return `{ "error": { "code": "...", "message": "...", "hint": "...", "retryable": false, "sqlstate": "...", "request_id": "..." } }`.
+Inspect `error.hint` for immediate self-correction guidance.

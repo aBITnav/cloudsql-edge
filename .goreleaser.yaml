@@ -1,0 +1,43 @@
+version: 2
+
+project_name: cloudsql-edge
+
+before:
+  hooks:
+    - go mod tidy
+    - go test -race ./...
+
+builds:
+  - id: cloudsql-edge
+    main: ./cmd/cloudsql-edge
+    binary: cloudsql-edge
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/aBITnav/cloudsql-edge/internal/version.Version={{.Version}}
+      - -X github.com/aBITnav/cloudsql-edge/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/aBITnav/cloudsql-edge/internal/version.BuildDate={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

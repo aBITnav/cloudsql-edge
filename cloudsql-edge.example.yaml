@@ -1,0 +1,98 @@
+# cloudsql-edge reference enterprise configuration
+# Supports ${ENV_VAR} expansion for secrets injected via Cloud Run Secret Manager.
+
+environment: production
+
+server:
+  addr: ":8080"
+  read_timeout: 30s
+  write_timeout: 65s
+  idle_timeout: 120s
+  shutdown_timeout: 15s
+  max_body_bytes: 4194304 # 4 MiB
+  allowed_origins:
+    - "https://app.example.com"
+  enable_openapi: true
+  enable_llms_txt: true
+  enable_schema_api: true
+  public_base_url: "https://cloudsql-edge.example.com"
+
+database:
+  engine: postgres # postgres | mysql | mock
+  instance: "my-gcp-project:us-central1:prod-pg"
+  read_replica_instance: "my-gcp-project:us-central1:prod-pg-replica"
+  database: "appdb"
+  user: "cloudsql-edge-sa@my-gcp-project.iam"
+  iam_auth: true
+  ip_type: private # private | psc | public
+  lazy_refresh: true # Recommended for Cloud Run CPU throttling
+  auto_read_split: true
+  max_open_conns: 20
+  min_idle_conns: 2
+  max_conn_lifetime: 30m
+  max_conn_idle_time: 5m
+  connect_timeout: 10s
+
+auth:
+  issuer: "cloudsql-edge"
+  signing_keys:
+    # Support multiple keys simultaneously for zero-downtime key rotation.
+    - key_id: "k1"
+      secret: "${CLOUDSQL_EDGE_SIGNING_SECRET}"
+  oidc:
+    enabled: false
+    audience: "https://cloudsql-edge.example.com"
+    allowed_domains:
+      - "my-gcp-project.iam.gserviceaccount.com"
+    default_scopes:
+      - "query:read"
+      - "query:write"
+      - "tx"
+      - "mcp"
+    default_read_only: false
+
+guardrails:
+  default_max_rows: 1000
+  hard_max_rows: 10000
+  default_query_timeout: 15s
+  max_query_timeout: 60s
+  max_batch_statements: 50
+  read_only_global: false
+  allow_multi_statement: false
+  block_ddl: true
+  rate_limit_rps: 100
+  rate_limit_burst: 200
+
+transactions:
+  enabled: true
+  max_active: 64
+  idle_timeout: 30s
+  max_lifetime: 5m
+
+websocket:
+  enabled: true
+  max_active: 128
+  idle_timeout: 5m
+
+mcp:
+  enabled: true
+  server_name: "cloudsql-edge-prod"
+  enable_schema_tools: true
+  enable_explain_tool: true
+  enable_readonly_sql: false # Keep false in prod; expose curated declarative tools below
+  default_max_rows: 200
+  tools:
+    - name: "get_user_by_email"
+      description: "Fetch a single user record by exact email address (read-only)"
+      sql: "SELECT id, email, name, active, role FROM users WHERE email = $1"
+      read_only: true
+      max_rows: 1
+      params:
+        - name: "email"
+          type: "string"
+          description: "Exact email address to search"
+          required: true
+
+logging:
+  level: info
+  format: json
