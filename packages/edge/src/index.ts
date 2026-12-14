@@ -67,6 +67,7 @@ export interface SchemaSearchResponse {
 
 export interface ApprovalProposal {
   approval_id: string;
+  approval_token?: string;
   status: "pending" | "approved" | "rejected" | "expired";
   tool_name?: string;
   requested_by: string;
@@ -446,9 +447,13 @@ export class CloudSQLEdgeClient {
     return this.request("GET", `/v1/approvals${qs}`, undefined, { retryable: true });
   }
 
-  /** Approve and commit a pending dry-run verified mutation proposal. */
-  async approveProposal(approvalId: string): Promise<ApprovalProposal> {
-    return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/approve`);
+  /** Approve and commit a pending dry-run verified mutation proposal (pass approvalToken when signed-token enforcement is enabled). */
+  async approveProposal(approvalId: string, approvalToken?: string): Promise<ApprovalProposal> {
+    return this.request(
+      "POST",
+      `/v1/approvals/${encodeURIComponent(approvalId)}/approve`,
+      approvalToken ? { approval_token: approvalToken } : {},
+    );
   }
 
   /** Reject a pending mutation proposal. */

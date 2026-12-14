@@ -66,7 +66,11 @@ func NewServer(
 	wsTun := ws.NewTunnel(cfg.WebSocket, engine, logger)
 	schemaIdx := schema.NewIndex(engine, 2*time.Minute)
 	redactor := guardrails.NewRedactor(cfg.Guardrails.PII)
-	approvalStore := approvals.NewStore(cfg.Approvals)
+	approvalSecret := cfg.Approvals.SigningSecret
+	if approvalSecret == "" && len(cfg.Auth.SigningKeys) > 0 {
+		approvalSecret = cfg.Auth.SigningKeys[0].Secret
+	}
+	approvalStore := approvals.NewStore(cfg.Approvals, engine, approvalSecret)
 	swrCache := cache.NewSWRCache(cfg.Cache)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, metrics)
 	limiter := NewPrincipalRateLimiter(cfg.Guardrails.RateLimitRPS, cfg.Guardrails.RateLimitBurst)
@@ -217,6 +221,10 @@ type cacheInvalidateDTO struct {
 	Tags []string `json:"tags"`
 }
 
+type approveApprovalDTO struct {
+	ApprovalToken string `json:"approval_token,omitempty"`
+}
+
 type rejectApprovalDTO struct {
 	Reason string `json:"reason,omitempty"`
 }
@@ -259,15 +267,16 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		"pool":              s.engine.Stats(),
 		"active_txs":        s.txMgr.ActiveCount(),
 		"active_ws":         s.wsTun.ActiveCount(),
-		"pending_approvals": s.approvals.PendingCount(),
-		"cache_entries":     s.swrCache.Size(),
+		"pending_approvals":  s.approvals.PendingCount(ctx),
+		"approvals_backend":  s.approvals.BackendName(),
+		"cache_entries":      s.swrCache.Size(),
 	})
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount(), s.approvals.PendingCount(), s.swrCache.Size())
+	s.metrics.WritePrometheus(w, s.engine.Stats(), s.txMgr.ActiveCount(), s.wsTun.ActiveCount(), s.approvals.PendingCount(r.Context()), s.swrCache.Size())
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
@@ -841,8 +850,15 @@ func (s *Server) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 	statusFilter := approvals.Status(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))))
-	list := s.approvals.List(statusFilter)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	list, err := s.approvals.List(ctx, statusFilter)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"backend":   s.approvals.BackendName(),
 		"approvals": list,
 		"count":     len(list),
 	})
@@ -851,11 +867,20 @@ func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleApprovalApprove(w http.ResponseWriter, r *http.Request) {
 	principal, _ := auth.PrincipalFromContext(r.Context())
 	id := r.PathValue("id")
+	var req approveApprovalDTO
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := s.decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			s.writeError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "Optionally pass { \"approval_token\": \"cse_apr_v1...\" }.", false, "")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
 	defer cancel()
-	prop, err := s.approvals.Approve(ctx, id, principal.Subject, s.engine, s.cfg.Guardrails.DefaultMaxRows)
+	prop, err := s.approvals.Approve(ctx, id, principal.Subject, req.ApprovalToken, s.engine, s.cfg.Guardrails.DefaultMaxRows)
 	if err != nil {
 		switch {
+		case errors.Is(err, approvals.ErrInvalidApprovalToken):
+			s.writeError(w, r, http.StatusForbidden, "INVALID_APPROVAL_TOKEN", err.Error(), "Pass the exact unmodified approval_token returned when the proposal was created.", false, "")
 		case errors.Is(err, approvals.ErrApprovalNotFound):
 			s.writeError(w, r, http.StatusNotFound, "APPROVAL_NOT_FOUND", err.Error(), "List active proposals with GET /v1/approvals.", false, "")
 		case errors.Is(err, approvals.ErrApprovalResolved):
@@ -875,7 +900,9 @@ func (s *Server) handleApprovalReject(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.ContentLength != 0 {
 		_ = s.decodeJSON(w, r, &req)
 	}
-	prop, err := s.approvals.Reject(id, principal.Subject, req.Reason)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Guardrails.DefaultQueryTimeout)
+	defer cancel()
+	prop, err := s.approvals.Reject(ctx, id, principal.Subject, req.Reason)
 	if err != nil {
 		switch {
 		case errors.Is(err, approvals.ErrApprovalNotFound):

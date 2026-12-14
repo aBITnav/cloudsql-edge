@@ -170,8 +170,9 @@ class CloudSQLEdgeClient:
         qs = f"?status={urllib.parse.quote(status)}" if status else ""
         return self._request("GET", f"/v1/approvals{qs}")
 
-    def approve_proposal(self, approval_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/approve")
+    def approve_proposal(self, approval_id: str, *, approval_token: str | None = None) -> dict[str, Any]:
+        body = {"approval_token": approval_token} if approval_token else {}
+        return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/approve", body)
 
     def reject_proposal(self, approval_id: str, reason: str = "") -> dict[str, Any]:
         return self._request("POST", f"/v1/approvals/{urllib.parse.quote(approval_id)}/reject", {"reason": reason})

@@ -12,7 +12,7 @@ This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready
   - `costgate.go`: Pre-flight `EXPLAIN (FORMAT JSON)` cost & row-scan circuit breaker (`422 QUERY_COST_EXCEEDED`).
   - `redactor.go`: Column-level PII policies (`deny` / `mask` / `hash`), compiled pattern scrubbing (SSN, Luhn cards, JWT, GCP/AWS keys), and `<untrusted_database_rows>` XML prompt-injection fencing.
 - `internal/db/` — Unified `Engine` interface (`postgres.go`, `mysql.go`, `mock.go`) supporting `SET LOCAL` RLS (`set_config(..., true)`), `DryRun` (`BEGIN; ...; ROLLBACK;`), `ForeignKeys`, `SlowQueries`, `HealthAdvisors`, and RLS-scoped `VectorSearch` (`pgvector` + FTS RRF).
-- `internal/approvals/` — 2-phase human-in-the-loop mutation approval store with dry-run previews, single-use commit guards, TTL expiration, and webhook notifications.
+- `internal/approvals/` — Multi-replica 2-phase human-in-the-loop mutation approval store (`memory` or persistent Cloud SQL `_cloudsql_edge_approvals` table with atomic conditional `UPDATE` claiming, HMAC-SHA256 `approval_token` verification, DB tamper digest checks, TTL expiration, and webhooks).
 - `internal/schema/` — Lazily-refreshed semantic schema index with BM25 keyword ranking, 1-hop FK graph traversal, compact DDL rendering, and compact Markdown table formatting (`FormatCompactResult`).
 - `internal/cache/` — Tenant-isolated regional Stale-While-Revalidate (SWR) LRU cache with singleflight coalescing and tag invalidation.
 - `internal/tx/` — Pinned HTTP transaction manager with principal ownership isolation & idle/max-lifetime reaping.
