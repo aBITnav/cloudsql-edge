@@ -25,6 +25,79 @@ export interface QueryResult<TRow = Record<string, unknown>> {
   duration_ms: number;
   target: "primary" | "replica";
   command_tag?: string;
+  dry_run?: boolean;
+  rolled_back?: boolean;
+}
+
+export interface CacheDirective {
+  /** Fresh cache TTL in milliseconds. */
+  ttlMs?: number;
+  /** Stale-While-Revalidate window in milliseconds. */
+  swrMs?: number;
+  /** Cache tags for targeted invalidation on writes. */
+  tags?: string[];
+}
+
+export interface VectorSearchOptions {
+  collection: string;
+  embedding: number[];
+  hybridQuery?: string;
+  filter?: Record<string, unknown>;
+  topK?: number;
+}
+
+export interface VectorMatch {
+  id: unknown;
+  content: string;
+  score: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SchemaSearchResponse {
+  query: string;
+  total_tables_in_db: number;
+  compact_ddl_context: string;
+  matches: Array<{
+    table: SchemaTable;
+    columns: SchemaColumn[];
+    score: number;
+    compact_ddl: string;
+  }>;
+}
+
+export interface ApprovalProposal {
+  approval_id: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  tool_name?: string;
+  requested_by: string;
+  resolved_by?: string;
+  sql: string;
+  digest: string;
+  dry_run_preview?: QueryResult;
+  exec_result?: QueryResult;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AdvisorReport {
+  dialect: Dialect;
+  findings: Array<{
+    category: string;
+    severity: string;
+    code: string;
+    object: string;
+    title: string;
+    detail: string;
+    recommendation: string;
+  }>;
+  slow_queries?: Array<{
+    query: string;
+    calls: number;
+    mean_ms: number;
+    total_ms: number;
+    rows: number;
+    cache_hit_percent?: number;
+  }>;
 }
 
 export interface BatchStatement {
@@ -51,6 +124,12 @@ export interface QueryOptions {
   mode?: QueryMode;
   maxRows?: number;
   timeoutMs?: number;
+  /** Execute inside BEGIN ... ROLLBACK to preview rows_affected without committing. */
+  dryRun?: boolean;
+  /** Regional SWR cache directive (read-only queries only; automatically tenant-scoped). */
+  cache?: CacheDirective;
+  /** Evict regional SWR cache entries tagged with these tags after query succeeds. */
+  invalidateTags?: string[];
   /** Allow automatic retry on transient 502/503/504 errors. Defaults to true for mode="read", false otherwise. */
   retryable?: boolean;
 }
@@ -206,9 +285,29 @@ export class CloudSQLEdgeClient {
         mode: opts.mode ?? "auto",
         ...(opts.maxRows !== undefined ? { max_rows: opts.maxRows } : {}),
         ...(opts.timeoutMs !== undefined ? { timeout_ms: opts.timeoutMs } : {}),
+        ...(opts.dryRun ? { dry_run: true } : {}),
+        ...(opts.cache
+          ? {
+              cache: {
+                ...(opts.cache.ttlMs !== undefined ? { ttl_ms: opts.cache.ttlMs } : {}),
+                ...(opts.cache.swrMs !== undefined ? { swr_ms: opts.cache.swrMs } : {}),
+                ...(opts.cache.tags ? { tags: opts.cache.tags } : {}),
+              },
+            }
+          : {}),
+        ...(opts.invalidateTags?.length ? { invalidate_tags: opts.invalidateTags } : {}),
       },
       { timeoutMs: opts.timeoutMs, retryable },
     );
+  }
+
+  /** Safely preview a mutation inside BEGIN ... ROLLBACK without committing changes. */
+  async dryRun<TRow = Record<string, unknown>>(
+    statement: string | ParameterizedSQL,
+    params?: unknown[],
+    opts: Omit<QueryOptions, "dryRun" | "cache"> = {},
+  ): Promise<QueryResult<TRow>> {
+    return this.query<TRow>(statement, params, { ...opts, dryRun: true, retryable: false });
   }
 
   /** Execute a single query returning compact array rows (ideal for ORM adapters). */
@@ -304,6 +403,57 @@ export class CloudSQLEdgeClient {
       await tx.rollback().catch(() => undefined);
       throw err;
     }
+  }
+
+  /** Token-budgeted semantic schema search with 1-hop FK neighbor discovery. */
+  async searchSchema(query: string, opts?: { limit?: number; neighbors?: boolean }): Promise<SchemaSearchResponse> {
+    const params = new URLSearchParams({ q: query });
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.neighbors === false) params.set("neighbors", "false");
+    return this.request("GET", `/v1/schema/search?${params.toString()}`, undefined, { retryable: true });
+  }
+
+  /** RLS-enforced hybrid pgvector similarity + optional full-text search. */
+  async vectorSearch(opts: VectorSearchOptions): Promise<{ collection: string; matches: VectorMatch[] }> {
+    return this.request(
+      "POST",
+      "/v1/vector/search",
+      {
+        collection: opts.collection,
+        embedding: opts.embedding,
+        ...(opts.hybridQuery ? { hybrid_query: opts.hybridQuery } : {}),
+        ...(opts.filter ? { filter: opts.filter } : {}),
+        ...(opts.topK !== undefined ? { top_k: opts.topK } : {}),
+      },
+      { retryable: true },
+    );
+  }
+
+  /** Live slow queries and automated security/performance advisor findings. */
+  async advisors(limit?: number): Promise<AdvisorReport> {
+    const qs = limit !== undefined ? `?limit=${limit}` : "";
+    return this.request("GET", `/v1/advisors${qs}`, undefined, { retryable: true });
+  }
+
+  /** Evict regional SWR cache entries associated with any of the given tags. */
+  async invalidateCache(tags: string[]): Promise<{ evicted: number; tags: string[] }> {
+    return this.request("POST", "/v1/cache/invalidate", { tags });
+  }
+
+  /** List pending or resolved 2-phase human-in-the-loop mutation approvals. */
+  async listApprovals(status?: ApprovalProposal["status"]): Promise<{ approvals: ApprovalProposal[]; count: number }> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request("GET", `/v1/approvals${qs}`, undefined, { retryable: true });
+  }
+
+  /** Approve and commit a pending dry-run verified mutation proposal. */
+  async approveProposal(approvalId: string): Promise<ApprovalProposal> {
+    return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/approve`);
+  }
+
+  /** Reject a pending mutation proposal. */
+  async rejectProposal(approvalId: string, reason?: string): Promise<ApprovalProposal> {
+    return this.request("POST", `/v1/approvals/${encodeURIComponent(approvalId)}/reject`, reason ? { reason } : {});
   }
 
   /** Read-only schema overview for developer tools and AI agents. */

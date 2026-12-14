@@ -36,6 +36,7 @@ type QueryOptions struct {
 	RowFormat   RowFormat
 	Target      QueryTarget
 	ReadOnlyTx  bool
+	SessionVars map[string]string // Transaction-local RLS session variables (SET LOCAL via set_config)
 }
 
 // Column describes a result column with wire-level type metadata for ORM adapters.
@@ -57,24 +58,27 @@ type QueryResult struct {
 	DurationMS   float64          `json:"duration_ms"`
 	Target       QueryTarget      `json:"target"`
 	CommandTag   string           `json:"command_tag,omitempty"`
+	DryRun       bool             `json:"dry_run,omitempty"`
+	RolledBack   bool             `json:"rolled_back,omitempty"`
 }
 
 // TxOptions configures a database transaction.
 type TxOptions struct {
-	Isolation string // "read_committed", "repeatable_read", "serializable"
-	ReadOnly  bool
+	Isolation   string // "read_committed", "repeatable_read", "serializable"
+	ReadOnly    bool
+	SessionVars map[string]string // Transaction-local RLS session variables
 }
 
 // PoolStats summarizes connection pool saturation for readiness & Prometheus metrics.
 type PoolStats struct {
-	PrimaryOpen   int32 `json:"primary_open"`
-	PrimaryIdle   int32 `json:"primary_idle"`
-	PrimaryInUse  int32 `json:"primary_in_use"`
-	PrimaryMax    int32 `json:"primary_max"`
-	ReplicaOpen   int32 `json:"replica_open,omitempty"`
-	ReplicaIdle   int32 `json:"replica_idle,omitempty"`
-	ReplicaInUse  int32 `json:"replica_in_use,omitempty"`
-	ReplicaMax    int32 `json:"replica_max,omitempty"`
+	PrimaryOpen  int32 `json:"primary_open"`
+	PrimaryIdle  int32 `json:"primary_idle"`
+	PrimaryInUse int32 `json:"primary_in_use"`
+	PrimaryMax   int32 `json:"primary_max"`
+	ReplicaOpen  int32 `json:"replica_open,omitempty"`
+	ReplicaIdle  int32 `json:"replica_idle,omitempty"`
+	ReplicaInUse int32 `json:"replica_in_use,omitempty"`
+	ReplicaMax   int32 `json:"replica_max,omitempty"`
 }
 
 // SchemaTable represents high-level metadata for schema introspection and MCP tools.
@@ -95,6 +99,56 @@ type SchemaColumn struct {
 	IsPrimaryKey bool   `json:"is_primary_key"`
 }
 
+// ForeignKey represents a relational join edge between two tables.
+type ForeignKey struct {
+	ConstraintName string `json:"constraint_name"`
+	SourceSchema   string `json:"source_schema"`
+	SourceTable    string `json:"source_table"`
+	SourceColumn   string `json:"source_column"`
+	TargetSchema   string `json:"target_schema"`
+	TargetTable    string `json:"target_table"`
+	TargetColumn   string `json:"target_column"`
+}
+
+// SlowQueryDigest summarizes a top slow query from pg_stat_statements / performance_schema.
+type SlowQueryDigest struct {
+	Query      string  `json:"query"`
+	Calls      int64   `json:"calls"`
+	MeanMS     float64 `json:"mean_ms"`
+	TotalMS    float64 `json:"total_ms"`
+	Rows       int64   `json:"rows"`
+	HitPercent float64 `json:"cache_hit_percent,omitempty"`
+}
+
+// AdvisorFinding is an actionable performance or security recommendation for agents & developers.
+type AdvisorFinding struct {
+	Category       string `json:"category"` // "security", "performance", "schema"
+	Severity       string `json:"severity"` // "high", "medium", "low"
+	Code           string `json:"code"`
+	Object         string `json:"object"`
+	Title          string `json:"title"`
+	Detail         string `json:"detail"`
+	Recommendation string `json:"recommendation"`
+}
+
+// VectorSearchRequest executes a tenant-isolated pgvector similarity + optional FTS hybrid search.
+type VectorSearchRequest struct {
+	Collection  string
+	Embedding   []float64
+	HybridQuery string
+	Filter      map[string]any
+	TopK        int
+	SessionVars map[string]string
+}
+
+// VectorMatch is a single ranked result from hybrid pgvector search.
+type VectorMatch struct {
+	ID       any            `json:"id"`
+	Content  string         `json:"content"`
+	Score    float64        `json:"score"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+}
+
 // Tx represents an active database transaction.
 type Tx interface {
 	Query(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error)
@@ -106,9 +160,14 @@ type Tx interface {
 type Engine interface {
 	Dialect() config.EngineKind
 	Query(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error)
+	DryRun(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error)
 	BeginTx(ctx context.Context, opts TxOptions) (Tx, error)
 	SchemaOverview(ctx context.Context) ([]SchemaTable, error)
 	DescribeTable(ctx context.Context, schema, table string) ([]SchemaColumn, error)
+	ForeignKeys(ctx context.Context) ([]ForeignKey, error)
+	SlowQueries(ctx context.Context, limit int) ([]SlowQueryDigest, error)
+	HealthAdvisors(ctx context.Context) ([]AdvisorFinding, error)
+	VectorSearch(ctx context.Context, col config.VectorCollectionConfig, req VectorSearchRequest) ([]VectorMatch, error)
 	Ping(ctx context.Context) error
 	Stats() PoolStats
 	HasReadReplica() bool
@@ -159,12 +218,9 @@ func IsTransientError(err error) bool {
 		return true
 	}
 	state := ExtractSQLState(err)
-	// Postgres serialization failure (40001), deadlock (40P01), connection errors (08xxx),
-	// cannot connect now (57P03).
 	if len(state) >= 2 && (state[:2] == "08" || state == "40001" || state == "40P01" || state == "57P03") {
 		return true
 	}
-	// MySQL deadlock (1213), lock wait timeout (1205)
 	if state == "MYSQL_1213" || state == "MYSQL_1205" {
 		return true
 	}
@@ -198,13 +254,11 @@ func normalizeValue(v any) any {
 	case nil:
 		return nil
 	case []byte:
-		// Preserve valid UTF-8 strings (common in MySQL driver), hex-encode binary blobs.
 		if isPrintableUTF8(val) {
 			return string(val)
 		}
 		return "\\x" + hex.EncodeToString(val)
 	case [16]byte:
-		// pgx UUID byte arrays -> canonical UUID string
 		return fmt.Sprintf("%x-%x-%x-%x-%x", val[0:4], val[4:6], val[6:8], val[8:10], val[10:16])
 	case time.Time:
 		return val.UTC().Format(time.RFC3339Nano)

@@ -19,12 +19,16 @@ type Registry struct {
 	httpReqs     map[string]int64
 	queryCounts  map[string]int64
 	mcpCalls     map[string]int64
+	cacheCounts  map[string]int64
 	bucketCounts []int64
 	latSum       float64
 	latCount     int64
 
-	rowsReturned atomic.Int64
-	startedAt    time.Time
+	rowsReturned     atomic.Int64
+	costGateBlocked  atomic.Int64
+	piiRedactedCells atomic.Int64
+	dryRuns          atomic.Int64
+	startedAt        time.Time
 }
 
 // NewRegistry creates a new metrics Registry.
@@ -33,6 +37,7 @@ func NewRegistry() *Registry {
 		httpReqs:     make(map[string]int64),
 		queryCounts:  make(map[string]int64),
 		mcpCalls:     make(map[string]int64),
+		cacheCounts:  make(map[string]int64),
 		bucketCounts: make([]int64, len(latencyBuckets)+1),
 		startedAt:    time.Now(),
 	}
@@ -86,24 +91,38 @@ func (r *Registry) ObserveMCP(tool string, ok bool) {
 	r.mu.Unlock()
 }
 
+// ObserveCache records a cache HIT, STALE, or MISS event.
+func (r *Registry) ObserveCache(status string) {
+	key := fmt.Sprintf(`status=%q`, status)
+	r.mu.Lock()
+	r.cacheCounts[key]++
+	r.mu.Unlock()
+}
+
+// ObserveCostGateBlocked increments the EXPLAIN cost circuit-breaker counter.
+func (r *Registry) ObserveCostGateBlocked() { r.costGateBlocked.Add(1) }
+
+// ObservePIIRedacted increments the count of redacted/masked PII cells.
+func (r *Registry) ObservePIIRedacted(n int) {
+	if n > 0 {
+		r.piiRedactedCells.Add(int64(n))
+	}
+}
+
+// ObserveDryRun increments the transactional dry-run execution counter.
+func (r *Registry) ObserveDryRun() { r.dryRuns.Add(1) }
+
 // WritePrometheus writes all metrics in Prometheus text exposition format (0.0.4).
-func (r *Registry) WritePrometheus(w io.Writer, poolStats db.PoolStats, activeTxs int, activeWS int64) {
+func (r *Registry) WritePrometheus(w io.Writer, poolStats db.PoolStats, activeTxs int, activeWS int64, pendingApprovals int, cacheEntries int) {
 	r.mu.RLock()
 	httpKeys := sortedKeys(r.httpReqs)
-	httpSnap := make(map[string]int64, len(r.httpReqs))
-	for _, k := range httpKeys {
-		httpSnap[k] = r.httpReqs[k]
-	}
+	httpSnap := copyMap(r.httpReqs)
 	qKeys := sortedKeys(r.queryCounts)
-	qSnap := make(map[string]int64, len(r.queryCounts))
-	for _, k := range qKeys {
-		qSnap[k] = r.queryCounts[k]
-	}
+	qSnap := copyMap(r.queryCounts)
 	mcpKeys := sortedKeys(r.mcpCalls)
-	mcpSnap := make(map[string]int64, len(r.mcpCalls))
-	for _, k := range mcpKeys {
-		mcpSnap[k] = r.mcpCalls[k]
-	}
+	mcpSnap := copyMap(r.mcpCalls)
+	cacheKeys := sortedKeys(r.cacheCounts)
+	cacheSnap := copyMap(r.cacheCounts)
 	buckets := append([]int64(nil), r.bucketCounts...)
 	latSum := r.latSum
 	latCount := r.latCount
@@ -144,6 +163,32 @@ func (r *Registry) WritePrometheus(w io.Writer, poolStats db.PoolStats, activeTx
 		fmt.Fprintf(w, "cloudsql_edge_mcp_calls_total{%s} %d\n", k, mcpSnap[k])
 	}
 
+	fmt.Fprintf(w, "# HELP cloudsql_edge_cache_requests_total Regional SWR cache lookups by status.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_cache_requests_total counter\n")
+	for _, k := range cacheKeys {
+		fmt.Fprintf(w, "cloudsql_edge_cache_requests_total{%s} %d\n", k, cacheSnap[k])
+	}
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_cost_gate_blocked_total Queries blocked by the EXPLAIN cost circuit breaker.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_cost_gate_blocked_total counter\n")
+	fmt.Fprintf(w, "cloudsql_edge_cost_gate_blocked_total %d\n", r.costGateBlocked.Load())
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_pii_redacted_cells_total Cells masked or redacted by PII middleware.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_pii_redacted_cells_total counter\n")
+	fmt.Fprintf(w, "cloudsql_edge_pii_redacted_cells_total %d\n", r.piiRedactedCells.Load())
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_dry_runs_total Transactional dry-run mutations executed and rolled back.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_dry_runs_total counter\n")
+	fmt.Fprintf(w, "cloudsql_edge_dry_runs_total %d\n", r.dryRuns.Load())
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_pending_approvals Pending human-in-the-loop mutation approvals.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_pending_approvals gauge\n")
+	fmt.Fprintf(w, "cloudsql_edge_pending_approvals %d\n", pendingApprovals)
+
+	fmt.Fprintf(w, "# HELP cloudsql_edge_cache_entries Active entries stored in regional SWR cache.\n")
+	fmt.Fprintf(w, "# TYPE cloudsql_edge_cache_entries gauge\n")
+	fmt.Fprintf(w, "cloudsql_edge_cache_entries %d\n", cacheEntries)
+
 	fmt.Fprintf(w, "# HELP cloudsql_edge_active_transactions Currently open pinned HTTP transactions.\n")
 	fmt.Fprintf(w, "# TYPE cloudsql_edge_active_transactions gauge\n")
 	fmt.Fprintf(w, "cloudsql_edge_active_transactions %d\n", activeTxs)
@@ -173,4 +218,12 @@ func sortedKeys(m map[string]int64) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func copyMap(m map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

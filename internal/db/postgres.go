@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,10 +18,10 @@ import (
 )
 
 type postgresEngine struct {
-	cfg      config.DatabaseConfig
-	primary  *pgxpool.Pool
-	replica  *pgxpool.Pool
-	dialer   *cloudsqlconn.Dialer
+	cfg     config.DatabaseConfig
+	primary *pgxpool.Pool
+	replica *pgxpool.Pool
+	dialer  *cloudsqlconn.Dialer
 }
 
 func openPostgres(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
@@ -81,6 +84,16 @@ func buildPGPool(ctx context.Context, cfg config.DatabaseConfig, directDSN, inst
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres config: %w", err)
 	}
+	// Configure pool-safe QueryExecMode to prevent PgBouncer/Managed Pooler prepared-statement collisions.
+	switch cfg.QueryExecMode {
+	case config.ExecModeSimpleProtocol:
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	case config.ExecModeExec:
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	case config.ExecModeCacheStatement:
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	}
+
 	if cfg.MaxOpenConns > 0 {
 		poolCfg.MaxConns = cfg.MaxOpenConns
 	}
@@ -116,8 +129,7 @@ func pgQuoteConnVal(s string) string {
 }
 
 func (e *postgresEngine) Dialect() config.EngineKind { return config.EnginePostgres }
-
-func (e *postgresEngine) HasReadReplica() bool { return e.replica != nil }
+func (e *postgresEngine) HasReadReplica() bool       { return e.replica != nil }
 
 func (e *postgresEngine) Query(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error) {
 	pool := e.primary
@@ -127,12 +139,22 @@ func (e *postgresEngine) Query(ctx context.Context, sql string, params []any, op
 		target = TargetReplica
 	}
 
-	if opts.ReadOnlyTx {
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	// Any query requiring ReadOnlyTx OR RLS SessionVars runs in an explicit transaction
+	// using SELECT set_config($1, $2, true) so session context can never leak across pooled conns.
+	if opts.ReadOnlyTx || len(opts.SessionVars) > 0 {
+		txOpts := pgx.TxOptions{}
+		if opts.ReadOnlyTx {
+			txOpts.AccessMode = pgx.ReadOnly
+		}
+		tx, err := pool.BeginTx(ctx, txOpts)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+
+		if err := applyPGSessionVars(ctx, tx, opts.SessionVars); err != nil {
+			return nil, err
+		}
 		res, err := execPGQuery(ctx, tx, sql, params, opts, target)
 		if err != nil {
 			return nil, err
@@ -144,6 +166,44 @@ func (e *postgresEngine) Query(ctx context.Context, sql string, params []any, op
 	}
 
 	return execPGQuery(ctx, pool, sql, params, opts, target)
+}
+
+// DryRun executes a statement inside a real transaction, captures affected/returning rows, and unconditionally rolls back.
+func (e *postgresEngine) DryRun(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error) {
+	tx, err := e.primary.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	if err := applyPGSessionVars(ctx, tx, opts.SessionVars); err != nil {
+		return nil, err
+	}
+	res, err := execPGQuery(ctx, tx, sql, params, opts, TargetPrimary)
+	if err != nil {
+		return nil, err
+	}
+	_ = tx.Rollback(ctx)
+	res.DryRun = true
+	res.RolledBack = true
+	return res, nil
+}
+
+func applyPGSessionVars(ctx context.Context, tx pgx.Tx, vars map[string]string) error {
+	if len(vars) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(vars))
+	for k := range vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, err := tx.Exec(ctx, "SELECT set_config($1, $2, true)", k, vars[k]); err != nil {
+			return fmt.Errorf("apply RLS session var %q: %w", k, err)
+		}
+	}
+	return nil
 }
 
 type pgQuerier interface {
@@ -256,6 +316,10 @@ func (e *postgresEngine) BeginTx(ctx context.Context, opts TxOptions) (Tx, error
 	if err != nil {
 		return nil, err
 	}
+	if err := applyPGSessionVars(ctx, tx, opts.SessionVars); err != nil {
+		_ = tx.Rollback(context.Background())
+		return nil, err
+	}
 	return &postgresTx{tx: tx, target: target}, nil
 }
 
@@ -348,6 +412,302 @@ ORDER BY c.ordinal_position`
 		cols = append(cols, col)
 	}
 	return cols, rows.Err()
+}
+
+func (e *postgresEngine) ForeignKeys(ctx context.Context) ([]ForeignKey, error) {
+	const q = `
+SELECT
+  tc.constraint_name,
+  tc.table_schema,
+  tc.table_name,
+  kcu.column_name,
+  ccu.table_schema AS target_schema,
+  ccu.table_name AS target_table,
+  ccu.column_name AS target_column
+FROM information_schema.table_constraints tc
+JOIN information_schema.key_column_usage kcu
+  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+JOIN information_schema.constraint_column_usage ccu
+  ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+WHERE tc.constraint_type = 'FOREIGN KEY'
+  AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+ORDER BY tc.table_schema, tc.table_name, kcu.column_name
+LIMIT 1000`
+	pool := e.primary
+	if e.replica != nil {
+		pool = e.replica
+	}
+	rows, err := pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ForeignKey
+	for rows.Next() {
+		var fk ForeignKey
+		if err := rows.Scan(&fk.ConstraintName, &fk.SourceSchema, &fk.SourceTable, &fk.SourceColumn, &fk.TargetSchema, &fk.TargetTable, &fk.TargetColumn); err != nil {
+			return nil, err
+		}
+		out = append(out, fk)
+	}
+	return out, rows.Err()
+}
+
+func (e *postgresEngine) SlowQueries(ctx context.Context, limit int) ([]SlowQueryDigest, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	const q = `
+SELECT
+  LEFT(query, 500) AS query,
+  calls,
+  ROUND(mean_exec_time::numeric, 2)::float8 AS mean_ms,
+  ROUND(total_exec_time::numeric, 2)::float8 AS total_ms,
+  rows,
+  CASE WHEN (shared_blks_hit + shared_blks_read) > 0
+       THEN ROUND((100.0 * shared_blks_hit / (shared_blks_hit + shared_blks_read))::numeric, 2)::float8
+       ELSE 100.0 END AS hit_pct
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT $1`
+	rows, err := e.primary.Query(ctx, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query pg_stat_statements (ensure pg_stat_statements extension is enabled): %w", err)
+	}
+	defer rows.Close()
+	var out []SlowQueryDigest
+	for rows.Next() {
+		var d SlowQueryDigest
+		if err := rows.Scan(&d.Query, &d.Calls, &d.MeanMS, &d.TotalMS, &d.Rows, &d.HitPercent); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (e *postgresEngine) HealthAdvisors(ctx context.Context) ([]AdvisorFinding, error) {
+	var findings []AdvisorFinding
+	pool := e.primary
+	if e.replica != nil {
+		pool = e.replica
+	}
+
+	// 1. Tables missing primary keys
+	if rows, err := pool.Query(ctx, `
+SELECT n.nspname || '.' || c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary)
+LIMIT 25`); err == nil {
+		for rows.Next() {
+			var obj string
+			if rows.Scan(&obj) == nil {
+				findings = append(findings, AdvisorFinding{
+					Category:       "schema",
+					Severity:       "medium",
+					Code:           "MISSING_PRIMARY_KEY",
+					Object:         obj,
+					Title:          "Table lacks a PRIMARY KEY",
+					Detail:         "Tables without primary keys degrade replication, logical decoding, and ORM updates.",
+					Recommendation: fmt.Sprintf("Add a surrogate or natural PRIMARY KEY to %s.", obj),
+				})
+			}
+		}
+		rows.Close()
+	}
+
+	// 2. Tables without Row-Level Security when RLS is enabled on the gateway
+	if e.cfg.RLS.Enabled {
+		if rows, err := pool.Query(ctx, `
+SELECT n.nspname || '.' || c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT c.relrowsecurity
+LIMIT 25`); err == nil {
+			for rows.Next() {
+				var obj string
+				if rows.Scan(&obj) == nil {
+					findings = append(findings, AdvisorFinding{
+						Category:       "security",
+						Severity:       "high",
+						Code:           "RLS_NOT_ENABLED",
+						Object:         obj,
+						Title:          "Row-Level Security is disabled on table",
+						Detail:         "Gateway RLS session injection is active, but this table does not enforce ROW LEVEL SECURITY.",
+						Recommendation: fmt.Sprintf("Run ALTER TABLE %s ENABLE ROW LEVEL SECURITY; ALTER TABLE %s FORCE ROW LEVEL SECURITY;", obj, obj),
+					})
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	// 3. High dead-tuple bloat
+	if rows, err := pool.Query(ctx, `
+SELECT schemaname || '.' || relname, n_dead_tup, n_live_tup
+FROM pg_stat_user_tables
+WHERE n_dead_tup > 10000 AND n_dead_tup > n_live_tup * 0.2
+ORDER BY n_dead_tup DESC
+LIMIT 15`); err == nil {
+		for rows.Next() {
+			var obj string
+			var dead, live int64
+			if rows.Scan(&obj, &dead, &live) == nil {
+				findings = append(findings, AdvisorFinding{
+					Category:       "performance",
+					Severity:       "medium",
+					Code:           "HIGH_DEAD_TUPLES",
+					Object:         obj,
+					Title:          "High dead tuple ratio (table bloat)",
+					Detail:         fmt.Sprintf("%d dead tuples vs %d live tuples.", dead, live),
+					Recommendation: fmt.Sprintf("Tune autovacuum thresholds or run VACUUM ANALYZE %s.", obj),
+				})
+			}
+		}
+		rows.Close()
+	}
+
+	// 4. Unused indexes (>1 MB, 0 scans)
+	if rows, err := pool.Query(ctx, `
+SELECT schemaname || '.' || indexrelname, pg_relation_size(indexrelid)
+FROM pg_stat_user_indexes
+WHERE idx_scan = 0 AND pg_relation_size(indexrelid) > 1048576
+ORDER BY pg_relation_size(indexrelid) DESC
+LIMIT 15`); err == nil {
+		for rows.Next() {
+			var obj string
+			var sizeBytes int64
+			if rows.Scan(&obj, &sizeBytes) == nil {
+				findings = append(findings, AdvisorFinding{
+					Category:       "performance",
+					Severity:       "low",
+					Code:           "UNUSED_INDEX",
+					Object:         obj,
+					Title:          "Unused index consuming write overhead",
+					Detail:         fmt.Sprintf("Index has 0 recorded scans and occupies %.1f MiB.", float64(sizeBytes)/(1024*1024)),
+					Recommendation: fmt.Sprintf("Verify workload history before dropping %s CONCURRENTLY.", obj),
+				})
+			}
+		}
+		rows.Close()
+	}
+
+	return findings, nil
+}
+
+// VectorSearch runs an RLS-enforced pgvector cosine similarity + optional FTS RRF hybrid search.
+func (e *postgresEngine) VectorSearch(ctx context.Context, col config.VectorCollectionConfig, req VectorSearchRequest) ([]VectorMatch, error) {
+	if len(req.Embedding) == 0 {
+		return nil, errors.New("embedding vector must not be empty")
+	}
+	if col.Dimensions > 0 && len(req.Embedding) != col.Dimensions {
+		return nil, fmt.Errorf("embedding dimension mismatch: got %d, expected %d", len(req.Embedding), col.Dimensions)
+	}
+	idCol := defaultCol(col.IDColumn, "id")
+	contentCol := defaultCol(col.ContentColumn, "content")
+	embCol := defaultCol(col.EmbeddingColumn, "embedding")
+	topK := req.TopK
+	if topK <= 0 {
+		topK = 10
+	}
+
+	vecLiteral := formatPGVector(req.Embedding)
+	args := []any{vecLiteral}
+	whereClauses := []string{fmt.Sprintf("%s IS NOT NULL", embCol)}
+
+	// Only allow metadata filters on explicitly allowlisted columns to prevent SQLi.
+	filterKeys := make([]string, 0, len(req.Filter))
+	for k := range req.Filter {
+		if !slices.Contains(col.MetadataColumns, k) {
+			return nil, fmt.Errorf("filter column %q is not allowlisted in vector.collections[%s].metadata_columns", k, col.Name)
+		}
+		filterKeys = append(filterKeys, k)
+	}
+	sort.Strings(filterKeys)
+	for _, k := range filterKeys {
+		args = append(args, req.Filter[k])
+		whereClauses = append(whereClauses, fmt.Sprintf("%s = $%d", k, len(args)))
+	}
+
+	metaSelect := ""
+	for _, mc := range col.MetadataColumns {
+		metaSelect += ", " + mc
+	}
+
+	scoreExpr := fmt.Sprintf("(1.0 - (%s <=> $1::vector))::float8", embCol)
+	if req.HybridQuery != "" && col.FTSColumn != "" {
+		args = append(args, req.HybridQuery)
+		ftsIdx := len(args)
+		scoreExpr = fmt.Sprintf(
+			"((0.7 * (1.0 - (%s <=> $1::vector))) + (0.3 * LEAST(1.0, ts_rank_cd(%s, plainto_tsquery('english', $%d)))))::float8",
+			embCol, col.FTSColumn, ftsIdx,
+		)
+	}
+	args = append(args, topK)
+	limitIdx := len(args)
+
+	query := fmt.Sprintf(
+		"SELECT %s, %s, %s AS score%s FROM %s WHERE %s ORDER BY score DESC LIMIT $%d",
+		idCol, contentCol, scoreExpr, metaSelect, col.Table, strings.Join(whereClauses, " AND "), limitIdx,
+	)
+
+	target := TargetPrimary
+	if e.replica != nil {
+		target = TargetReplica
+	}
+	res, err := e.Query(ctx, query, args, QueryOptions{
+		MaxRows:     topK,
+		RowFormat:   RowFormatObject,
+		Target:      target,
+		ReadOnlyTx:  true,
+		SessionVars: req.SessionVars,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	matches := make([]VectorMatch, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		meta := make(map[string]any, len(col.MetadataColumns))
+		for _, mc := range col.MetadataColumns {
+			if v, ok := r[mc]; ok {
+				meta[mc] = v
+			}
+		}
+		score, _ := r["score"].(float64)
+		matches = append(matches, VectorMatch{
+			ID:       r[idCol],
+			Content:  fmt.Sprint(r[contentCol]),
+			Score:    score,
+			Metadata: meta,
+		})
+	}
+	return matches, nil
+}
+
+func formatPGVector(v []float64) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, f := range v {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatFloat(f, 'f', -1, 64))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func defaultCol(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
 }
 
 func (e *postgresEngine) Ping(ctx context.Context) error {

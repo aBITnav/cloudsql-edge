@@ -27,6 +27,8 @@ const (
 	ScopeTx         = "tx"
 	ScopeWS         = "ws"
 	ScopeMCP        = "mcp"
+	ScopeAdvisor    = "advisor"
+	ScopeApprove    = "approve"
 	ScopeAdmin      = "admin"
 )
 
@@ -40,15 +42,64 @@ var (
 
 // Principal represents an authenticated caller and its effective security guardrails.
 type Principal struct {
-	Subject      string   `json:"sub"`
-	AuthMethod   string   `json:"auth_method"` // "hmac_jwt", "google_oidc", "api_key", "insecure_dev"
-	KeyID        string   `json:"kid,omitempty"`
-	TokenID      string   `json:"jti,omitempty"`
-	Scopes       []string `json:"scopes"`
-	ReadOnly     bool     `json:"read_only"`
-	MaxRows      int      `json:"max_rows,omitempty"`
-	TimeoutMS    int      `json:"timeout_ms,omitempty"`
-	RateLimitRPS float64  `json:"rate_limit_rps,omitempty"`
+	Subject      string            `json:"sub"`
+	AuthMethod   string            `json:"auth_method"` // "hmac_jwt", "google_oidc", "api_key", "insecure_dev"
+	KeyID        string            `json:"kid,omitempty"`
+	TokenID      string            `json:"jti,omitempty"`
+	Scopes       []string          `json:"scopes"`
+	ReadOnly     bool              `json:"read_only"`
+	MaxRows      int               `json:"max_rows,omitempty"`
+	TimeoutMS    int               `json:"timeout_ms,omitempty"`
+	RateLimitRPS float64           `json:"rate_limit_rps,omitempty"`
+	Attributes   map[string]string `json:"attrs,omitempty"` // Signed multi-tenant claims for RLS & authenticated params
+}
+
+// ClaimValue resolves a claim expression such as "sub", "tenant_id", or "claim.tenant_id".
+func (p Principal) ClaimValue(expr string) (string, bool) {
+	key := strings.TrimPrefix(strings.TrimSpace(expr), "claim.")
+	key = strings.TrimPrefix(key, "${claim.")
+	key = strings.TrimSuffix(key, "}")
+	switch key {
+	case "sub", "subject":
+		return p.Subject, p.Subject != ""
+	case "auth_method":
+		return p.AuthMethod, p.AuthMethod != ""
+	case "kid":
+		return p.KeyID, p.KeyID != ""
+	case "jti":
+		return p.TokenID, p.TokenID != ""
+	default:
+		if p.Attributes == nil {
+			return "", false
+		}
+		v, ok := p.Attributes[key]
+		return v, ok && v != ""
+	}
+}
+
+// ResolveRLSSessionVars resolves configured RLS session variable templates against verified Principal claims.
+func (p Principal) ResolveRLSSessionVars(cfg config.RLSConfig) (map[string]string, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	for _, reqClaim := range cfg.RequireClaims {
+		if _, ok := p.ClaimValue(reqClaim); !ok {
+			return nil, fmt.Errorf("missing required RLS claim %q on authenticated principal %q", reqClaim, p.Subject)
+		}
+	}
+	out := make(map[string]string, len(cfg.SessionVars))
+	for varName, tmpl := range cfg.SessionVars {
+		if strings.HasPrefix(tmpl, "${claim.") && strings.HasSuffix(tmpl, "}") {
+			val, ok := p.ClaimValue(tmpl)
+			if !ok {
+				continue
+			}
+			out[varName] = val
+		} else {
+			out[varName] = tmpl
+		}
+	}
+	return out, nil
 }
 
 // HasScope returns true if the principal carries the given scope or ScopeAdmin.
@@ -61,17 +112,18 @@ func (p Principal) HasScope(scope string) bool {
 
 // Claims is the JWT payload for cloudsql-edge HS256 scoped edge tokens.
 type Claims struct {
-	Issuer       string   `json:"iss,omitempty"`
-	Subject      string   `json:"sub"`
-	TokenID      string   `json:"jti,omitempty"`
-	IssuedAt     int64    `json:"iat"`
-	NotBefore    int64    `json:"nbf,omitempty"`
-	ExpiresAt    int64    `json:"exp"`
-	Scopes       []string `json:"scopes"`
-	ReadOnly     bool     `json:"read_only,omitempty"`
-	MaxRows      int      `json:"max_rows,omitempty"`
-	TimeoutMS    int      `json:"timeout_ms,omitempty"`
-	RateLimitRPS float64  `json:"rate_limit_rps,omitempty"`
+	Issuer       string            `json:"iss,omitempty"`
+	Subject      string            `json:"sub"`
+	TokenID      string            `json:"jti,omitempty"`
+	IssuedAt     int64             `json:"iat"`
+	NotBefore    int64             `json:"nbf,omitempty"`
+	ExpiresAt    int64             `json:"exp"`
+	Scopes       []string          `json:"scopes"`
+	ReadOnly     bool              `json:"read_only,omitempty"`
+	MaxRows      int               `json:"max_rows,omitempty"`
+	TimeoutMS    int               `json:"timeout_ms,omitempty"`
+	RateLimitRPS float64           `json:"rate_limit_rps,omitempty"`
+	Attributes   map[string]string `json:"attrs,omitempty"`
 }
 
 type jwtHeader struct {
@@ -99,6 +151,7 @@ type hashedAPIKey struct {
 	maxRows      int
 	timeoutMS    int
 	rateLimitRPS float64
+	attributes   map[string]string
 }
 
 // Authenticator verifies incoming credentials across HMAC JWTs, Google OIDC, and static API keys.
@@ -156,6 +209,7 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 			maxRows:      ak.MaxRows,
 			timeoutMS:    ak.TimeoutMS,
 			rateLimitRPS: ak.RateLimitPS,
+			attributes:   cloneStringMap(ak.Attributes),
 		})
 	}
 	return a, nil
@@ -244,6 +298,7 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, rawToken string) 
 					MaxRows:      k.maxRows,
 					TimeoutMS:    k.timeoutMS,
 					RateLimitRPS: k.rateLimitRPS,
+					Attributes:   cloneStringMap(k.attributes),
 				}, nil
 			}
 		}
@@ -338,6 +393,7 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 		MaxRows:      claims.MaxRows,
 		TimeoutMS:    claims.TimeoutMS,
 		RateLimitRPS: claims.RateLimitRPS,
+		Attributes:   cloneStringMap(claims.Attributes),
 	}, nil
 }
 
@@ -363,11 +419,23 @@ func (a *Authenticator) verifyGoogleOIDC(ctx context.Context, rawToken string) (
 	if len(scopes) == 0 {
 		scopes = []string{ScopeQueryRead}
 	}
+	attrs := make(map[string]string)
+	for oidcKey, attrKey := range a.cfg.OIDC.ClaimMapping {
+		if raw, ok := payload.Claims[oidcKey]; ok && raw != nil {
+			attrs[attrKey] = fmt.Sprint(raw)
+		}
+	}
+	if email != "" {
+		if _, exists := attrs["email"]; !exists {
+			attrs["email"] = email
+		}
+	}
 	return Principal{
 		Subject:    sub,
 		AuthMethod: "google_oidc",
 		Scopes:     append([]string(nil), scopes...),
 		ReadOnly:   a.cfg.OIDC.DefaultReadOnly,
+		Attributes: attrs,
 	}, nil
 }
 
@@ -434,6 +502,17 @@ func computeHMACSHA256(message string, secret []byte) []byte {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(message))
 	return mac.Sum(nil)
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 // Context helpers for passing Principal through middleware.

@@ -300,11 +300,11 @@ func TestSchemaAndMCPEndpointToolsAndResources(t *testing.T) {
 
 	// REST Schema overview + describe
 	rec, schemaBody := h.doJSON(t, http.MethodGet, "/v1/schema", h.roToken, nil)
-	if rec.Code != http.StatusOK || len(schemaBody["tables"].([]any)) != 2 {
+	if rec.Code != http.StatusOK || len(schemaBody["tables"].([]any)) != 3 {
 		t.Fatalf("unexpected /v1/schema: %d %+v", rec.Code, schemaBody)
 	}
 	rec, descBody := h.doJSON(t, http.MethodGet, "/v1/schema/users", h.roToken, nil)
-	if rec.Code != http.StatusOK || len(descBody["columns"].([]any)) != 5 {
+	if rec.Code != http.StatusOK || len(descBody["columns"].([]any)) != 7 {
 		t.Fatalf("unexpected /v1/schema/users: %d %+v", rec.Code, descBody)
 	}
 

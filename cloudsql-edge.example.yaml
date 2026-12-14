@@ -1,4 +1,4 @@
-# cloudsql-edge reference enterprise configuration
+# cloudsql-edge reference enterprise & agentic control-plane configuration
 # Supports ${ENV_VAR} expansion for secrets injected via Cloud Run Secret Manager.
 
 environment: production
@@ -15,6 +15,7 @@ server:
   enable_openapi: true
   enable_llms_txt: true
   enable_schema_api: true
+  enable_studio: false # Dev-only local UI; blocked in production
   public_base_url: "https://cloudsql-edge.example.com"
 
 database:
@@ -27,6 +28,13 @@ database:
   ip_type: private # private | psc | public
   lazy_refresh: true # Recommended for Cloud Run CPU throttling
   auto_read_split: true
+  query_exec_mode: exec # Pool-safe mode (prevents PgBouncer prepared-statement collisions)
+  rls:
+    enabled: true
+    require_claims: ["tenant_id"]
+    session_vars:
+      app.current_tenant: "${claim.tenant_id}"
+      app.current_user: "${claim.sub}"
   max_open_conns: 20
   min_idle_conns: 2
   max_conn_lifetime: 30m
@@ -36,7 +44,6 @@ database:
 auth:
   issuer: "cloudsql-edge"
   signing_keys:
-    # Support multiple keys simultaneously for zero-downtime key rotation.
     - key_id: "k1"
       secret: "${CLOUDSQL_EDGE_SIGNING_SECRET}"
   oidc:
@@ -62,6 +69,26 @@ guardrails:
   block_ddl: true
   rate_limit_rps: 100
   rate_limit_burst: 200
+  cost_gate:
+    enabled: true
+    apply_to_mcp: true
+    apply_to_http: false
+    max_plan_cost: 50000
+    max_plan_rows: 100000
+    block_seq_scan_above_rows: 50000
+  pii:
+    enabled: true
+    apply_to_http: false
+    apply_to_mcp: true
+    scrub_patterns: true
+    fence_mcp_output: true
+    columns:
+      - column: "*.password_hash"
+        action: deny
+      - column: "users.ssn"
+        action: deny
+      - column: "users.email"
+        action: mask
 
 transactions:
   enabled: true
@@ -74,23 +101,74 @@ websocket:
   max_active: 128
   idle_timeout: 5m
 
+approvals:
+  enabled: true
+  ttl: 15m
+  max_pending: 256
+  webhook_url: "" # Optional Slack/PagerDuty/Teams webhook for human-in-the-loop approvals
+
+cache:
+  enabled: true
+  max_entries: 2048
+  default_ttl: 10s
+  default_swr: 60s
+
+vector:
+  enabled: true
+  default_top_k: 10
+  max_top_k: 50
+  collections:
+    - name: "knowledge_base"
+      table: "public.documents"
+      id_column: "id"
+      content_column: "content"
+      embedding_column: "embedding"
+      fts_column: "fts_tsv"
+      metadata_columns: ["category", "source_url"]
+      dimensions: 768
+
 mcp:
   enabled: true
   server_name: "cloudsql-edge-prod"
   enable_schema_tools: true
   enable_explain_tool: true
-  enable_readonly_sql: false # Keep false in prod; expose curated declarative tools below
+  enable_dry_run_tool: true
+  enable_advisor_tools: true
+  enable_vector_tool: true
+  enable_readonly_sql: false # Keep false in prod; expose vetted declarative tools below
+  compact_output: true
+  max_response_bytes: 16384
   default_max_rows: 200
   tools:
-    - name: "get_user_by_email"
-      description: "Fetch a single user record by exact email address (read-only)"
-      sql: "SELECT id, email, name, active, role FROM users WHERE email = $1"
+    - name: "get_tenant_user_by_email"
+      description: "Fetch a user in the caller's verified tenant by exact email (read-only)"
+      sql: "SELECT id, email, name, active, role FROM users WHERE tenant_id = $1 AND email = $2"
       read_only: true
       max_rows: 1
       params:
+        - name: "tenant_id"
+          type: "string"
+          source: "claim.tenant_id" # Server-injected from verified JWT; hidden from LLM!
         - name: "email"
           type: "string"
           description: "Exact email address to search"
+          required: true
+    - name: "update_user_display_name"
+      description: "Propose renaming a user inside the caller's tenant (dry-run + human approval required)"
+      sql: "UPDATE users SET name = $1 WHERE tenant_id = $2 AND id = $3 RETURNING id, name"
+      read_only: false
+      require_approval: true
+      params:
+        - name: "name"
+          type: "string"
+          description: "New display name"
+          required: true
+        - name: "tenant_id"
+          type: "string"
+          source: "claim.tenant_id"
+        - name: "id"
+          type: "integer"
+          description: "User ID"
           required: true
 
 logging:

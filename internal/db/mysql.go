@@ -343,6 +343,112 @@ ORDER BY ordinal_position`
 	return cols, rows.Err()
 }
 
+func (e *mysqlEngine) DryRun(ctx context.Context, query string, params []any, opts QueryOptions) (*QueryResult, error) {
+	tx, err := e.primary.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := execSQLQuery(ctx, tx, query, params, opts, TargetPrimary)
+	if err != nil {
+		return nil, err
+	}
+	_ = tx.Rollback()
+	res.DryRun = true
+	res.RolledBack = true
+	return res, nil
+}
+
+func (e *mysqlEngine) ForeignKeys(ctx context.Context) ([]ForeignKey, error) {
+	const q = `
+SELECT constraint_name, table_schema, table_name, column_name,
+       referenced_table_schema, referenced_table_name, referenced_column_name
+FROM information_schema.key_column_usage
+WHERE table_schema = DATABASE() AND referenced_table_name IS NOT NULL
+ORDER BY table_name, column_name
+LIMIT 1000`
+	pool := e.primary
+	if e.replica != nil {
+		pool = e.replica
+	}
+	rows, err := pool.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ForeignKey
+	for rows.Next() {
+		var fk ForeignKey
+		if err := rows.Scan(&fk.ConstraintName, &fk.SourceSchema, &fk.SourceTable, &fk.SourceColumn, &fk.TargetSchema, &fk.TargetTable, &fk.TargetColumn); err != nil {
+			return nil, err
+		}
+		out = append(out, fk)
+	}
+	return out, rows.Err()
+}
+
+func (e *mysqlEngine) SlowQueries(ctx context.Context, limit int) ([]SlowQueryDigest, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	const q = `
+SELECT LEFT(digest_text, 500), count_star,
+       ROUND(avg_timer_wait / 1000000000, 2),
+       ROUND(sum_timer_wait / 1000000000, 2),
+       sum_rows_sent
+FROM performance_schema.events_statements_summary_by_digest
+WHERE schema_name = DATABASE()
+ORDER BY sum_timer_wait DESC
+LIMIT ?`
+	rows, err := e.primary.QueryContext(ctx, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SlowQueryDigest
+	for rows.Next() {
+		var d SlowQueryDigest
+		if err := rows.Scan(&d.Query, &d.Calls, &d.MeanMS, &d.TotalMS, &d.Rows); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (e *mysqlEngine) HealthAdvisors(ctx context.Context) ([]AdvisorFinding, error) {
+	var findings []AdvisorFinding
+	const q = `
+SELECT t.table_name
+FROM information_schema.tables t
+LEFT JOIN information_schema.table_constraints tc
+  ON tc.table_schema = t.table_schema AND tc.table_name = t.table_name AND tc.constraint_type = 'PRIMARY KEY'
+WHERE t.table_schema = DATABASE() AND t.table_type = 'BASE TABLE' AND tc.constraint_name IS NULL
+LIMIT 25`
+	if rows, err := e.primary.QueryContext(ctx, q); err == nil {
+		for rows.Next() {
+			var tbl string
+			if rows.Scan(&tbl) == nil {
+				findings = append(findings, AdvisorFinding{
+					Category:       "schema",
+					Severity:       "medium",
+					Code:           "MISSING_PRIMARY_KEY",
+					Object:         tbl,
+					Title:          "Table lacks a PRIMARY KEY",
+					Detail:         "InnoDB tables without primary keys hurt replication and clustered index performance.",
+					Recommendation: fmt.Sprintf("Add an explicit PRIMARY KEY to `%s`.", tbl),
+				})
+			}
+		}
+		rows.Close()
+	}
+	return findings, nil
+}
+
+func (e *mysqlEngine) VectorSearch(_ context.Context, _ config.VectorCollectionConfig, _ VectorSearchRequest) ([]VectorMatch, error) {
+	return nil, errors.New("pgvector hybrid search requires PostgreSQL engine")
+}
+
 func (e *mysqlEngine) Ping(ctx context.Context) error {
 	return e.primary.PingContext(ctx)
 }

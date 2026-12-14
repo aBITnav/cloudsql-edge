@@ -1,64 +1,53 @@
 # AGENTS.md — AI Coding Agent Guide for `cloudsql-edge`
 
-This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready serverless HTTP Data API, Interactive Transaction engine, WebSocket wire tunnel, and native MCP server for **Google Cloud SQL** (PostgreSQL & MySQL), paired with zero-dependency WinterCG TypeScript Edge SDKs (`@cloudsql/edge`, `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`).
+This repository implements **`cloudsql-edge`**: an open-source, enterprise-ready serverless HTTP Data API, Interactive Transaction engine, WebSocket wire tunnel, and **Agentic MCP Control Plane** for **Google Cloud SQL** (PostgreSQL & MySQL), paired with zero-dependency TypeScript Edge SDKs (`@cloudsql/edge`, `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`) and a zero-dependency Python SDK (`sdk/python`) for Google ADK & LangGraph.
 
 ## Repository Map
 
-- `cmd/cloudsql-edge/main.go` — Single-binary Go CLI (`serve`, `token mint`, `token verify`, `validate-config`, `version`).
-- `internal/config/` — YAML + `${ENV}` expansion + strict startup validation (`Config.Validate()`).
-- `internal/auth/` — Zero-trust authentication: HS256 scoped JWTs with multi-key rotation (`kid`), Google OIDC ID tokens (`idtoken`), constant-time SHA-256 static API keys, and WebSocket subprotocol token extraction.
-- `internal/guardrails/` — SQL lexical scanner (handles single quotes, dollar-quoted strings `$$...$$`, nested `/* */` comments) enforcing single-statement, read-only, DDL blocking, `EXPLAIN ANALYZE` blocking, and read-replica routing eligibility.
-- `internal/db/` — Unified `Engine` interface with:
-  - `postgres.go`: `pgx/v5` pool + `cloud-sql-go-connector` (mTLS 1.3 + IAM Auth + LazyRefresh + optional Read Replica pool).
-  - `mysql.go`: `go-sql-driver/mysql` + `cloud-sql-go-connector` (unique per-pool dialer registration + Read Replica pool).
-  - `mock.go`: Offline deterministic in-memory engine (`--engine=mock`) pre-seeded with `users` and `orders` for zero-GCP local dev and CI.
-- `internal/tx/` — Pinned HTTP transaction manager (`POST /v1/tx/begin|query|commit|rollback`) with strict principal-subject ownership binding and idle/max-lifetime reaping.
-- `internal/ws/` — Authenticated binary WebSocket-to-Cloud-SQL wire tunnel (`GET /v1/ws`, subprotocol `cloudsql-edge.v1`).
-- `internal/mcp/` — Native Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 server (`POST /mcp`) with built-in safe schema/EXPLAIN tools + declarative YAML SQL tools + `cloudsql://schema/overview` resource.
-- `internal/httpapi/` — HTTP routing, middleware (request ID, `traceparent`, CORS allowlist, per-principal rate limiter, panic recovery, `http.Hijacker`-preserving recorder), OpenAPI 3.1 (`/openapi.json`), and dynamic `/llms.txt`.
-- `internal/observability/` — Zero-dependency Prometheus text exposition metrics (`/metrics`).
-- `packages/edge/` — `@cloudsql/edge` zero-Node-dependency WinterCG client (`sql` tagged template, `query`, `batch`, `transaction`, `schema`, `mcp`, `wsDialConfig`).
-- `packages/drizzle/` — `@cloudsql/drizzle` Drizzle ORM HTTP proxy adapters for Postgres & MySQL.
-- `packages/prisma-adapter/` — `@cloudsql/prisma-adapter` Prisma Driver Adapter (`SqlDriverAdapterFactory`).
-- `deploy/terraform/` & `deploy/cloudrun/` — Production Cloud Run v2 + Direct VPC Egress + Secret Manager + least-privilege IAM deployment templates.
+- `cmd/cloudsql-edge/` — Single-binary Go CLI (`serve`, `token mint --attr`, `token verify`, `codegen`, `init`, `validate-config`, `version`).
+- `internal/config/` — YAML + `${ENV}` expansion + strict startup validation (RLS, Cost Gate, PII, Approvals, SWR Cache, `pgvector`, MCP, pool-safe `QueryExecMode`).
+- `internal/auth/` — Zero-trust authentication: HS256 scoped JWTs with multi-key rotation (`kid`) & signed `attrs` claims, Google OIDC ID tokens (`idtoken`), constant-time SHA-256 static API keys, and `ResolveRLSSessionVars()`.
+- `internal/guardrails/` —
+  - `sqlpolicy.go`: Lexical SQL scanner (quotes, `$$...$$`, nested `/* */`) blocking stacked queries, DDL, write CTEs in read-only mode, `SELECT INTO`, and `EXPLAIN ANALYZE`.
+  - `costgate.go`: Pre-flight `EXPLAIN (FORMAT JSON)` cost & row-scan circuit breaker (`422 QUERY_COST_EXCEEDED`).
+  - `redactor.go`: Column-level PII policies (`deny` / `mask` / `hash`), compiled pattern scrubbing (SSN, Luhn cards, JWT, GCP/AWS keys), and `<untrusted_database_rows>` XML prompt-injection fencing.
+- `internal/db/` — Unified `Engine` interface (`postgres.go`, `mysql.go`, `mock.go`) supporting `SET LOCAL` RLS (`set_config(..., true)`), `DryRun` (`BEGIN; ...; ROLLBACK;`), `ForeignKeys`, `SlowQueries`, `HealthAdvisors`, and RLS-scoped `VectorSearch` (`pgvector` + FTS RRF).
+- `internal/approvals/` — 2-phase human-in-the-loop mutation approval store with dry-run previews, single-use commit guards, TTL expiration, and webhook notifications.
+- `internal/schema/` — Lazily-refreshed semantic schema index with BM25 keyword ranking, 1-hop FK graph traversal, compact DDL rendering, and compact Markdown table formatting (`FormatCompactResult`).
+- `internal/cache/` — Tenant-isolated regional Stale-While-Revalidate (SWR) LRU cache with singleflight coalescing and tag invalidation.
+- `internal/tx/` — Pinned HTTP transaction manager with principal ownership isolation & idle/max-lifetime reaping.
+- `internal/ws/` — Authenticated binary WebSocket-to-Cloud-SQL wire tunnel (`GET /v1/ws`).
+- `internal/mcp/` — Streamable HTTP MCP JSON-RPC 2.0 server (`POST /mcp`) exposing `cloudsql_search_schema`, `cloudsql_dry_run_mutation`, `cloudsql_explain_query`, `cloudsql_semantic_search`, `cloudsql_slow_queries`, `cloudsql_health_advisors`, plus declarative tools with server-injected authenticated params (`source: "claim.*"`) and `require_approval: true`.
+- `internal/studio/` — Embedded dev-only browser UI (`GET /studio`, strictly disabled in `production`).
+- `packages/edge`, `packages/drizzle`, `packages/prisma-adapter`, `packages/ai-sdk` — Zero-Node-dependency WinterCG TypeScript SDKs.
+- `sdk/python/` — Zero-dependency Python 3.10+ client & Google ADK / LangGraph / OpenAI toolset loaders.
 
 ## Build, Test & Local Verification Commands
 
 ```bash
-# Run Go static checks & race-detector test suite (100% offline, zero TCP ports required)
+# Go vet + race-detector tests (100% offline)
 go vet ./...
 go test -race -count=1 ./...
 
-# Build binary
-make build
+# Python SDK tests
+PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
 
-# Validate reference config
+# Build binary & verify CLI subcommands
+make build
 CLOUDSQL_EDGE_SIGNING_SECRET="0123456789abcdef0123456789abcdef" \
   ./bin/cloudsql-edge validate-config --config=cloudsql-edge.example.yaml
+./bin/cloudsql-edge codegen --config=cloudsql-edge.example.yaml
+./bin/cloudsql-edge init --client antigravity --url http://localhost:8080 --out-dir /tmp/test-init
 
-# Mint a scoped read-only edge token for local/agent testing
-./bin/cloudsql-edge token mint \
-  --secret="0123456789abcdef0123456789abcdef" \
-  --sub="ai-agent" \
-  --scopes="query:read,mcp" \
-  --read-only \
-  --json
-
-# Run offline local gateway with mock Cloud SQL engine
-./bin/cloudsql-edge serve --engine=mock --allow-insecure-dev --addr=:8080
-
-# TypeScript packages (requires Node 20+ & pnpm 9+)
-pnpm install
-pnpm -r build
-pnpm --filter @cloudsql/edge test
+# Run offline local gateway + Dev Studio
+./bin/cloudsql-edge serve --engine=mock --allow-insecure-dev --studio --addr=:8080
 ```
 
 ## Security & Architecture Invariants (Do Not Violate)
 
-1. **Never bypass `guardrails.Validate`**: Every SQL execution path (`/v1/query`, `/v1/batch`, `/v1/tx/{id}/query`, `/mcp`) MUST validate SQL through `internal/guardrails` before touching the DB engine.
-2. **Never log raw credentials or SQL bind parameters**: Structured logs (`log/slog`) must never emit `Authorization` headers, signing secrets, or query `params`.
-3. **Preserve `http.Hijacker` on HTTP middleware wrappers**: `statusRecorder` in `internal/httpapi/server.go` MUST implement `Hijack()` so `GET /v1/ws` WebSocket upgrades work.
-4. **Principal isolation on transactions**: A pinned transaction created by `principal.Subject` MUST reject queries/commits/rollbacks from any other subject (`403 TX_FORBIDDEN`).
-5. **Production safety**: `auth.allow_insecure_dev` MUST remain rejected by `Config.Validate()` whenever `environment == "production"`.
-6. **Zero Node.js builtins in `packages/*`**: All TypeScript SDKs must stay WinterCG-pure (no `node:crypto`, `node:net`, `node:fs`, or `Buffer` dependencies).
-7. **Always return actionable error hints**: New API error responses must use `apiErrorEnvelope` with a machine-readable `code`, `retryable` flag, and human/agent-actionable `hint`.
+1. **Never bypass `guardrails.Validate`**: Every SQL path MUST validate SQL before touching the DB engine.
+2. **Never leak RLS session variables**: Postgres RLS MUST use transaction-local `SELECT set_config($1, $2, true)` inside an explicit transaction.
+3. **Never expose `param.Source` authenticated parameters to LLMs**: Claim-injected parameters MUST be stripped from MCP `tools/list` `inputSchema` and bound exclusively from verified JWT/OIDC claims.
+4. **Never share cache keys across tenants**: `cache.BuildKey` MUST include the resolved tenant/RLS scope.
+5. **Never enable `/studio` or `allow_insecure_dev` in `production`**: Enforced by `Config.Validate()`.
+6. **Preserve `http.Hijacker` on HTTP middleware wrappers** so `GET /v1/ws` WebSocket upgrades continue to work.
