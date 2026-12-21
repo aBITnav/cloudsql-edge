@@ -35,7 +35,8 @@ services:
     environment:
       CLOUDSQL_EDGE_CONFIG: /etc/cloudsql-edge/config.yaml
       CLOUDSQL_EDGE_SIGNING_SECRET: "0123456789abcdef0123456789abcdef"
-      CLOUDSQL_DIRECT_DSN: "postgres://postgres:devpassword@postgres:5432/appdb?sslmode=disable"
+      # Connect as non-superuser NOBYPASSRLS role so PostgreSQL RLS policies are actually enforced!
+      CLOUDSQL_DIRECT_DSN: "postgres://edge_app:edgeapppassword@postgres:5432/appdb?sslmode=disable"
     ports:
       - "8080:8080"
     volumes:

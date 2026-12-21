@@ -50,10 +50,24 @@ const (
 	ProviderGeneric CloudProvider = "generic"
 )
 
+// SharedStateConfig configures the cross-replica store for security state (JIT use counts & revocations,
+// tripwire quarantines). "memory" is process-local and is rejected in production when JIT or tripwire is on.
+type SharedStateConfig struct {
+	Backend   string        `yaml:"backend"` // memory | redis
+	Addr      string        `yaml:"addr"`
+	Username  string        `yaml:"username"`
+	Password  string        `yaml:"password"`
+	DB        int           `yaml:"db"`
+	TLS       bool          `yaml:"tls"`
+	Timeout   time.Duration `yaml:"timeout"`
+	KeyPrefix string        `yaml:"key_prefix"`
+}
+
 // Config is the root configuration for the cloudsql-edge gateway.
 type Config struct {
 	Environment  string                    `yaml:"environment"` // "production", "staging", "development"
 	Server       ServerConfig              `yaml:"server"`
+	SharedState  SharedStateConfig         `yaml:"shared_state"`
 	Database     DatabaseConfig            `yaml:"database"`
 	Databases    map[string]DatabaseConfig `yaml:"databases"` // Multi-instance / multi-cloud named routing map
 	KV           KVConfig                  `yaml:"kv"`        // Governed Redis / Valkey / Memorystore / ElastiCache / Azure Cache
@@ -715,7 +729,7 @@ func Default() Config {
 				DefaultReadOnly: false,
 			},
 			JIT: JITConfig{
-				Enabled:    true,
+				Enabled:    false, // requires shared_state.backend=redis in production
 				DefaultTTL: 5 * time.Minute,
 				MaxTTL:     1 * time.Hour,
 			},
@@ -1110,6 +1124,26 @@ func (c Config) Validate() error {
 	}
 	if c.Auth.OIDC.Enabled && c.Auth.OIDC.Audience == "" {
 		errs = append(errs, errors.New("auth.oidc.audience is required when auth.oidc.enabled=true"))
+	}
+
+	// Cross-replica security state: single-use JIT tokens and tripwire quarantines are meaningless
+	// if each replica keeps its own in-memory counters.
+	ssBackend := strings.ToLower(strings.TrimSpace(c.SharedState.Backend))
+	switch ssBackend {
+	case "", "memory", "redis", "valkey", "memorystore":
+	default:
+		errs = append(errs, fmt.Errorf("shared_state.backend must be memory or redis (got %q)", c.SharedState.Backend))
+	}
+	if ssBackend != "" && ssBackend != "memory" && strings.TrimSpace(c.SharedState.Addr) == "" {
+		errs = append(errs, errors.New("shared_state.addr is required when shared_state.backend=redis"))
+	}
+	if c.Environment == "production" && (ssBackend == "" || ssBackend == "memory") {
+		if c.Auth.JIT.Enabled {
+			errs = append(errs, errors.New("auth.jit.enabled requires shared_state.backend=redis in production (in-memory use counts are per-replica, so max_uses cannot be enforced)"))
+		}
+		if c.Guardrails.Tripwire.Enabled {
+			errs = append(errs, errors.New("guardrails.tripwire.enabled requires shared_state.backend=redis in production (in-memory quarantines are per-replica)"))
+		}
 	}
 
 	// Guardrails invariants

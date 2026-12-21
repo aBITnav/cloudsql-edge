@@ -1,0 +1,75 @@
+# Ready-to-use GitHub Actions CI workflow with real PostgreSQL 16 (pgvector) + Valkey integration tests.
+# Copy this file to `.github/workflows/ci.yml` in your repository.
+name: CI & Real-DB Security Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-and-config:
+    name: Go Unit (-race), Python ADK & Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Go vet & race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Validate production example config
+        run: |
+          CLOUDSQL_EDGE_SIGNING_SECRET="0123456789abcdef0123456789abcdef" \
+            go run ./cmd/cloudsql-edge validate-config --config=cloudsql-edge.example.yaml
+      - name: Python SDK & embedded isolation red-team tests
+        run: |
+          PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+
+  integration-real-db:
+    name: Real Postgres 16 (pgvector) + Valkey Red-Team Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: appdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: devpassword
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d appdb"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="valkey-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Seed hardened RLS schema & edge_app (NOBYPASSRLS) role
+        env:
+          PGPASSWORD: devpassword
+        run: |
+          psql -h 127.0.0.1 -U postgres -d appdb -v ON_ERROR_STOP=1 -f examples/local-compose/init.sql
+      - name: Run real-DB integration & red-team suite
+        env:
+          CLOUDSQL_TEST_DSN: postgres://edge_app:edgeapppassword@127.0.0.1:5432/appdb?sslmode=disable
+          CLOUDSQL_TEST_REDIS: 127.0.0.1:6379
+        run: |
+          go test -tags integration -race -v -count=1 ./internal/integration/...

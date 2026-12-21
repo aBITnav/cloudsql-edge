@@ -38,6 +38,7 @@ import (
 	"github.com/aBITnav/cloudsql-edge/internal/realtime"
 	"github.com/aBITnav/cloudsql-edge/internal/sandbox"
 	"github.com/aBITnav/cloudsql-edge/internal/schema"
+	"github.com/aBITnav/cloudsql-edge/internal/sharedstate"
 	"github.com/aBITnav/cloudsql-edge/internal/studio"
 	"github.com/aBITnav/cloudsql-edge/internal/tx"
 	"github.com/aBITnav/cloudsql-edge/internal/vector"
@@ -156,6 +157,14 @@ func NewServerWithRouter(
 	olapEng := olap.NewEngine(cfg.OLAP, nil)
 	driftDet := schema.NewDriftDetector()
 	tripwire := guardrails.NewTripwire(cfg.Guardrails.Tripwire)
+	if ss, err := sharedstate.New(cfg.SharedState); err != nil {
+		logger.Warn("shared_state initialization failed", "error", err)
+	} else if ss != nil {
+		if authenticator != nil {
+			authenticator.SetSharedStore(ss)
+		}
+		tripwire.SetSharedStore(ss)
+	}
 	joiner := polyglot.NewJoiner(cfg, engine, kvEng, docEng, redactor)
 	a2aSrv.SetV4Engines(kvEng, docEng, olapEng)
 	mcpSrv := mcp.NewServer(cfg, engine, schemaIdx, redactor, approvalStore, auditLogger, metrics, embedder, metricsCat, sandboxMgr)

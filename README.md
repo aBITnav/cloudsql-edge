@@ -107,7 +107,7 @@ agent = create_data_agent(edge, model="gemini-2.5-flash", name="enterprise_data_
 - **Federated Cloud SQL ↔ BigQuery Bridge (`POST /v1/federated/query`, `cloudsql_federated_query`):** Read-only BigQuery REST v2 queries with `maximumBytesBilled` caps, verified `@tenant_id` parameter injection, and conditional PII DDM.
 - **Agentic FinOps & Chargeback Attribution (`GET /v1/finops/attribution`, `cloudsql_finops_report`):** Tracks DB duration, rows scanned, embedding calls, cache savings, and estimated USD by `tenant`, `principal`, or `X-CloudSQL-Workflow-Id` (JSON & CSV export).
 - **PII-Safe Synthetic Seed Generator & PITR Sandbox Anonymizer (`cloudsql-edge seed`, `POST /v1/sandboxes/{id}/anonymize`):** FK-topologically-ordered synthetic fixture generator + strict sandbox-only (`sbx_*`) in-place PII anonymizer (hard-refuses primary production DBs).
-- **Google Cloud DLP Adapter & Index Recommendation Engine (`GET /v1/advisors/indexes`, `cloudsql_recommend_indexes`):** Pluggable Cloud DLP REST v2 `content:deidentify` for HIPAA/PCI infoTypes + synthesized `CREATE INDEX CONCURRENTLY` DDL recommendations.
+- **Google Cloud DLP Adapter & Index Recommendation Engine (`GET /v1/advisors/indexes`, `cloudsql_recommend_indexes`):** Pluggable Cloud DLP REST v2 `content:deidentify` for configurable sensitive infoTypes + synthesized `CREATE INDEX CONCURRENTLY` DDL recommendations.
 
 ### 0. Highlights from v2.0 (MCP 2026, GraphQL, CDC & Enterprise Governance)
 - **MCP 2026 OAuth 2.1 Resource Server (`RFC 9728` + `RFC 8707`):** `GET /.well-known/oauth-protected-resource`, RFC 9728 `WWW-Authenticate` discovery headers, and strict `aud` resource-indicator binding (`--aud` on `token mint`).
@@ -145,6 +145,29 @@ agent = create_data_agent(edge, model="gemini-2.5-flash", name="enterprise_data_
 - **Enterprise Telemetry:** **OpenTelemetry W3C `traceparent` tracing**, async **SIEM / BigQuery audit webhook**, immutable audit log (`GET /v1/audit`), SQL fingerprint & per-tenant attribution (`GET /v1/stats/queries`), live DB advisors (`GET /v1/advisors`), feature negotiation (`GET /v1/capabilities`), OpenAPI 3.1, live `/llms.txt`, and Prometheus `/metrics`.
 - **PR SQL Regression Gate (`cloudsql-edge gate` & `action.yml`):** Lint migration & query SQL in GitHub Actions with Markdown PR comments and configurable `--fail-on` severity.
 - **SDKs & IDE Tooling:** `@cloudsql/edge`, `@cloudsql/pg-ws` (drop-in `node-postgres` WebSocket shim), `@cloudsql/drizzle`, `@cloudsql/prisma-adapter`, `@cloudsql/ai-sdk`, zero-dep `sdk/python` (Google ADK / LangGraph), `cloudsql-edge init`, `cloudsql-edge codegen`, and embedded dev-only `/studio`.
+
+---
+
+## When NOT to Use `cloudsql-edge`
+
+Adding an HTTP/MCP gateway in front of Cloud SQL introduces an extra network hop, failure domain, and YAML configuration surface. **Do not put `cloudsql-edge` in the hot path if you do not need it:**
+
+- **Standard VPC backends or server-rendered web apps** (Cloud Run/GKE/Compute Engine talking to a single Cloud SQL instance with trusted application code): use the official Cloud SQL Language Connectors or Cloud SQL Auth Proxy + Managed Connection Pooling directly. It is simpler, faster, and has fewer moving parts.
+- **Unverified compliance checklists:** `cloudsql-edge` provides defense-in-depth guardrails (RLS session-variable binding, column/pattern PII redaction, optional Cloud DLP hooks, audit logs), **not** an audited HIPAA, PCI-DSS, or SOC 2 certification. Always enforce tenant isolation in the database engine itself (least-privilege `NOSUPERUSER NOBYPASSRLS` role + `FORCE ROW LEVEL SECURITY` + `WITH CHECK` policies).
+- **Recommended adoption path:** Start with one narrow, non-production slice—such as read-only MCP/ADK tools or the PR SQL lint gate (`action.yml`)—and verify against a real database before enabling agent writes, PITR sandboxes, or multi-cloud routing.
+
+## Verification Matrix (Real-DB vs. Mock)
+
+| Security / Runtime Boundary | Unit / Mock Tests (`go test ./...`) | Real-DB Integration Suite (`make test-integration`) |
+| :--- | :---: | :---: |
+| **PostgreSQL RLS tenant isolation** (`SET LOCAL`, `FORCE ROW LEVEL SECURITY`, `NOBYPASSRLS` role, `WITH CHECK` writes) | Mock stub only | **Real Postgres 16** (`internal/integration/postgres_valkey_test.go`) |
+| **SQL policy anti-tampering** (`SET`/`RESET`/`DISCARD`/`LOAD`, `set_config`, quoted `"set_config"`, `pg_read_file`, `dblink`) | Unit + red-team tests (`session_tampering_test.go`) | **Real Postgres 16** |
+| **PII column-alias redaction** (`SELECT ssn AS x` via Postgres wire `TableOID` + `TableAttributeNumber`) | Unit test (`redactor_test.go`) | **Real Postgres 16** |
+| **Live RLS posture audit** (`pg_class` + `pg_policies`) | Mock stub | **Real Postgres 16** |
+| **Cross-replica JIT single-use tokens & Tripwire quarantine** (Redis/Valkey shared state, fail-closed) | Multi-replica fake RESP2 tests (`jit_test.go`, `tripwire_test.go`) | **Real Valkey 8** |
+| **Python embedded ADK tenant isolation** (per-tenant SQLite DB + `ATTACH` authorizer; `set_config` on external DB-API) | Red-team suite (`sdk/python/tests/test_embedded_isolation_redteam.py`) | External DB-API `connect_fn` tested with mock cursor |
+
+> Run `make test-integration` locally (spins up `docker-compose.yml` Postgres 16 + pgvector + Valkey 8) or copy `docs/github-actions-integration.yml` to `.github/workflows/ci.yml`.
 
 ---
 

@@ -1,12 +1,15 @@
 package guardrails
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/sharedstate"
 )
 
 // TripwireAlert records a behavioral anomaly or suspected data-exfiltration trigger.
@@ -42,7 +45,26 @@ type Tripwire struct {
 	mu      sync.Mutex
 	state   map[string]*principalBehavior
 	alerts  []TripwireAlert
+	store   sharedstate.Store
 	nowFunc func() time.Time
+}
+
+type sharedQuarantine struct {
+	Subject   string    `json:"subject"`
+	Action    string    `json:"action"`
+	Reason    string    `json:"reason"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// SetSharedStore attaches a shared state backend (e.g. Redis/Valkey) so denial/PII/row
+// counters and quarantine decisions are enforced consistently across replicas.
+func (t *Tripwire) SetSharedStore(store sharedstate.Store) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.store = store
 }
 
 // NewTripwire constructs a Tripwire firewall from config.
@@ -81,6 +103,26 @@ func (t *Tripwire) Check(subject string) (blocked bool, downgradeReadOnly bool, 
 		return false, false, ""
 	}
 	t.mu.Lock()
+	store := t.store
+	t.mu.Unlock()
+	if store != nil && store.Shared() {
+		raw, ok, err := store.Get(context.Background(), "tw:q:"+subject)
+		if err != nil {
+			// Fail closed if shared quarantine store is unreachable.
+			return true, false, "tripwire shared state unreachable"
+		}
+		if ok {
+			var q sharedQuarantine
+			if json.Unmarshal([]byte(raw), &q) == nil && t.nowFunc().Before(q.ExpiresAt) {
+				if strings.EqualFold(q.Action, "downgrade_readonly") {
+					return false, true, q.Reason
+				}
+				return true, false, q.Reason
+			}
+		}
+		return false, false, ""
+	}
+	t.mu.Lock()
 	defer t.mu.Unlock()
 	pb := t.state[subject]
 	if pb == nil || pb.quarantineEnd.IsZero() {
@@ -105,6 +147,17 @@ func (t *Tripwire) RecordDenial(subject, tenant, code string) *TripwireAlert {
 		return nil
 	}
 	t.mu.Lock()
+	store := t.store
+	t.mu.Unlock()
+	if store != nil && store.Shared() {
+		now := t.nowFunc()
+		n, err := store.IncrBy(context.Background(), "tw:den:"+subject, 1, t.cfg.Window)
+		if err == nil && int(n) >= t.cfg.MaxGuardrailDenials {
+			return t.tripShared(store, subject, tenant, fmt.Sprintf("%d security/guardrail denials within %s (latest: %s)", n, t.cfg.Window, code), now)
+		}
+		return nil
+	}
+	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.nowFunc()
 	pb := t.getOrCreate(subject)
@@ -121,6 +174,25 @@ func (t *Tripwire) RecordDenial(subject, tenant, code string) *TripwireAlert {
 // tripping the exfiltration firewall if thresholds are exceeded within cfg.Window.
 func (t *Tripwire) RecordActivity(subject, tenant string, rowsReturned int64, piiRedacted int) *TripwireAlert {
 	if !t.Enabled() || subject == "" {
+		return nil
+	}
+	t.mu.Lock()
+	store := t.store
+	t.mu.Unlock()
+	if store != nil && store.Shared() {
+		now := t.nowFunc()
+		if piiRedacted > 0 {
+			piiSum, err := store.IncrBy(context.Background(), "tw:pii:"+subject, int64(piiRedacted), t.cfg.Window)
+			if err == nil && int(piiSum) >= t.cfg.MaxPIIRedactions {
+				return t.tripShared(store, subject, tenant, fmt.Sprintf("%d PII cells touched/redacted within %s (suspected PII scraping)", piiSum, t.cfg.Window), now)
+			}
+		}
+		if rowsReturned > 0 {
+			rowSum, err := store.IncrBy(context.Background(), "tw:row:"+subject, rowsReturned, t.cfg.Window)
+			if err == nil && rowSum >= t.cfg.MaxRowsExtracted {
+				return t.tripShared(store, subject, tenant, fmt.Sprintf("%d rows extracted within %s (suspected bulk exfiltration)", rowSum, t.cfg.Window), now)
+			}
+		}
 		return nil
 	}
 	t.mu.Lock()
@@ -160,6 +232,14 @@ func (t *Tripwire) Unblock(subject string) bool {
 		return false
 	}
 	t.mu.Lock()
+	store := t.store
+	t.mu.Unlock()
+	if store != nil && store.Shared() {
+		_, existed, _ := store.Get(context.Background(), "tw:q:"+subject)
+		_ = store.Del(context.Background(), "tw:q:"+subject, "tw:den:"+subject, "tw:pii:"+subject, "tw:row:"+subject)
+		return existed
+	}
+	t.mu.Lock()
 	defer t.mu.Unlock()
 	pb, ok := t.state[subject]
 	if !ok {
@@ -172,6 +252,29 @@ func (t *Tripwire) Unblock(subject string) bool {
 	pb.piiEvents = nil
 	pb.rowEvents = nil
 	return true
+}
+
+func (t *Tripwire) tripShared(store sharedstate.Store, subject, tenant, reason string, now time.Time) *TripwireAlert {
+	exp := now.Add(t.cfg.QuarantineTTL).UTC()
+	q := sharedQuarantine{Subject: subject, Action: t.cfg.Action, Reason: reason, ExpiresAt: exp}
+	if b, err := json.Marshal(q); err == nil {
+		_ = store.Set(context.Background(), "tw:q:"+subject, string(b), t.cfg.QuarantineTTL)
+	}
+	alert := TripwireAlert{
+		Subject:     subject,
+		Tenant:      tenant,
+		Reason:      reason,
+		Action:      t.cfg.Action,
+		TriggeredAt: now.UTC(),
+		ExpiresAt:   exp,
+	}
+	t.mu.Lock()
+	t.alerts = append(t.alerts, alert)
+	if len(t.alerts) > 200 {
+		t.alerts = t.alerts[len(t.alerts)-200:]
+	}
+	t.mu.Unlock()
+	return &alert
 }
 
 // Status returns active quarantined principals and recent behavioral alerts.

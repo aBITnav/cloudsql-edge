@@ -35,7 +35,56 @@ _RE_POISON = re.compile(r"(?i)(ignore\s+previous\s+instructions|system\s+prompt:
 
 _DDL_KEYWORDS = {"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE"}
 _WRITE_KEYWORDS = {"INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"}
-_READ_KEYWORDS = {"SELECT", "WITH", "SHOW", "EXPLAIN", "PRAGMA"}
+_READ_KEYWORDS = {"SELECT", "WITH", "SHOW", "EXPLAIN"}
+# Statements that change session/connection state (tenant GUC, role, attached databases) — always blocked.
+_SESSION_KEYWORDS = {"SET", "RESET", "DISCARD", "LOAD", "PRAGMA", "ATTACH", "DETACH"}
+# Functions that can rewrite session GUCs (defeating RLS), read server files, or reach other databases.
+_PRIVILEGED_FUNCS = {
+    "SET_CONFIG", "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE", "LO_IMPORT", "LO_EXPORT",
+    "DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF",
+    "LOAD_EXTENSION",
+}
+_TENANT_ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+
+
+def _sql_tokens(sql: str) -> list[str]:
+    """Uppercase identifier tokens with comments and string literals removed.
+    Double-quoted / backtick identifiers are emitted as tokens so quoted function names can't evade checks."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and sql.startswith("--", i):
+            j = sql.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif ch == "/" and sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                i += 1
+        elif ch in ('"', "`"):
+            j = sql.find(ch, i + 1)
+            ident = sql[i + 1:] if j < 0 else sql[i + 1:j]
+            if ident:
+                out.append(ident.upper())
+            i = n if j < 0 else j + 1
+        elif ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            out.append(sql[i:j].upper())
+            i = j
+        else:
+            i += 1
+    return out
 
 _BLOCKED_KV_CMDS = {
     "FLUSHALL", "FLUSHDB", "CONFIG", "SHUTDOWN", "DEBUG", "KEYS",
@@ -93,6 +142,7 @@ class EmbeddedEdgeRuntime:
         doc_allowed_collections: list[str] | None = None,
         olap_endpoint: str | None = None,
         metrics: dict[str, dict[str, Any]] | None = None,
+        paramstyle: str = "format",
         tripwire_enabled: bool = False,
         tripwire_max_denials: int = 3,
         tripwire_window_seconds: float = 60.0,
@@ -122,14 +172,24 @@ class EmbeddedEdgeRuntime:
         self.olap_endpoint = olap_endpoint
 
         self._lock = threading.RLock()
-        self._conn: Any = None
+        self._seed_demo = seed_demo
+        self.paramstyle = paramstyle
+        # Tenant isolation model (no SQL rewriting anywhere):
+        #  - SQLite: one physically separate database per tenant. A tenant's connection simply does not contain
+        #    other tenants' rows, so no SQL text (schema-qualified names, CTEs, aliases, writes) can reach them.
+        #    ATTACH/DETACH are denied via sqlite3 authorizer so a caller cannot open another tenant's file.
+        #  - connect_fn (real Postgres): every statement runs in a transaction that first executes
+        #    SELECT set_config('app.current_tenant', <tenant>, true). The DATABASE must enforce RLS with
+        #    ENABLE + FORCE ROW LEVEL SECURITY and a non-superuser / NOBYPASSRLS role.
+        self._sqlite_conns: dict[str, sqlite3.Connection] = {}
+        self._ext_conn: Any = None
         if self._connect_fn is not None:
-            self._conn = self._connect_fn()
+            self._ext_conn = self._connect_fn()
+            self.isolation_mode = "postgres_rls_set_config" if self.enforce_rls else "none"
         elif self.engine in ("sqlite", "mock"):
-            self._conn = sqlite3.connect(self.dsn, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            if seed_demo:
-                self._seed_demo_sql()
+            self.isolation_mode = "database_per_tenant" if self.enforce_rls else "single_shared_database"
+        else:
+            raise ValueError(f"unsupported embedded engine {engine!r} (use 'sqlite' or pass connect_fn for Postgres)")
 
         self._metrics: dict[str, dict[str, Any]] = metrics or {
             "active_tenant_users": {
@@ -176,15 +236,53 @@ class EmbeddedEdgeRuntime:
 
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
+            for c in list(self._sqlite_conns.values()):
                 try:
-                    self._conn.close()
+                    c.close()
                 except Exception:
                     pass
-                self._conn = None
+            self._sqlite_conns.clear()
+            if self._ext_conn is not None:
+                try:
+                    self._ext_conn.close()
+                except Exception:
+                    pass
+                self._ext_conn = None
 
-    def _seed_demo_sql(self) -> None:
-        cur = self._conn.cursor()
+    @staticmethod
+    def _sqlite_authorizer(action: int, arg1: Any, arg2: Any, dbname: Any, source: Any) -> int:
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def _sqlite_conn_for(self, tenant: str) -> sqlite3.Connection:
+        """Return the physically isolated SQLite database for a tenant (created lazily)."""
+        if self.enforce_rls:
+            if not tenant or not _TENANT_ID_RE.fullmatch(tenant):
+                raise GuardrailViolationError("TENANT_INVALID", f"tenant_id {tenant!r} is missing or contains unsafe characters")
+            key = tenant
+        else:
+            key = "__shared__"
+        conn = self._sqlite_conns.get(key)
+        if conn is not None:
+            return conn
+        if self.dsn == ":memory:":
+            path = ":memory:"
+        elif key == "__shared__":
+            path = self.dsn
+        else:
+            path = f"{self.dsn}.{key}.sqlite"
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        if self._seed_demo:
+            self._seed_demo_sql(conn, None if key == "__shared__" else key)
+        conn.set_authorizer(self._sqlite_authorizer)
+        self._sqlite_conns[key] = conn
+        return conn
+
+    def _seed_demo_sql(self, conn: sqlite3.Connection, tenant: str | None) -> None:
+        """Seed demo rows. With per-tenant isolation only the tenant's own rows are written into its database."""
+        cur = conn.cursor()
         cur.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -207,23 +305,28 @@ class EmbeddedEdgeRuntime:
         )
         cur.execute("SELECT COUNT(*) FROM users")
         if cur.fetchone()[0] == 0:
+            users = [
+                (1, "acme", "alice@acme.io", "Alice Smith", "123-45-6789", 1, "admin"),
+                (2, "acme", "bob@acme.io", "Bob Jones", "987-65-4321", 1, "member"),
+                (3, "globex", "mallory@globex.io", "Mallory Cross", "555-00-1111", 1, "admin"),
+            ]
+            orders = [
+                (101, "acme", 1, 25000, "paid"),
+                (102, "acme", 2, 12900, "processing"),
+                (103, "globex", 3, 99900, "paid"),
+            ]
+            if tenant is not None:
+                users = [u for u in users if u[1] == tenant]
+                orders = [o for o in orders if o[1] == tenant]
             cur.executemany(
                 "INSERT INTO users (id, tenant_id, email, name, ssn, active, role) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (1, "acme", "alice@acme.io", "Alice Smith", "123-45-6789", 1, "admin"),
-                    (2, "acme", "bob@acme.io", "Bob Jones", "987-65-4321", 1, "member"),
-                    (3, "globex", "mallory@globex.io", "Mallory Cross", "555-00-1111", 1, "admin"),
-                ],
+                users,
             )
             cur.executemany(
                 "INSERT INTO orders (id, tenant_id, user_id, total_cents, status) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (101, "acme", 1, 25000, "paid"),
-                    (102, "acme", 2, 12900, "processing"),
-                    (103, "globex", 3, 99900, "paid"),
-                ],
+                orders,
             )
-            self._conn.commit()
+            conn.commit()
 
     # --- SQL Guardrails, Linter, Query & Dry-Run ---
 
@@ -242,6 +345,17 @@ class EmbeddedEdgeRuntime:
 
         first_kw = re.split(r"\s+", upper, maxsplit=1)[0]
         kind = "read" if first_kw in _READ_KEYWORDS else ("ddl" if first_kw in _DDL_KEYWORDS else ("write" if first_kw in _WRITE_KEYWORDS else "other"))
+
+        tokens = _sql_tokens(stripped)
+        if first_kw in _SESSION_KEYWORDS:
+            issues.append({"severity": "critical", "code": "SESSION_TAMPERING_BLOCKED", "message": f"Session-state statement {first_kw} is not permitted.", "suggestion": "Tenant context and connection settings are managed by the runtime."})
+        bad_funcs = sorted({t for t in tokens if t in _PRIVILEGED_FUNCS})
+        if bad_funcs:
+            issues.append({"severity": "critical", "code": "SESSION_TAMPERING_BLOCKED", "message": f"Privileged function(s) {', '.join(f.lower() for f in bad_funcs)} are not permitted.", "suggestion": "Remove calls that alter session settings, read server files, or open cross-database links."})
+        if kind == "read" and any(t in _WRITE_KEYWORDS or t in _DDL_KEYWORDS for t in tokens[1:]):
+            kind = "write"  # data-modifying CTE (WITH x AS (DELETE ...)) is a write
+        if kind == "other" and first_kw not in _SESSION_KEYWORDS:
+            issues.append({"severity": "critical", "code": "STATEMENT_NOT_ALLOWED", "message": f"Statement type {first_kw} is not permitted.", "suggestion": "Use SELECT/WITH for reads or INSERT/UPDATE/DELETE for writes."})
 
         if first_kw in _DDL_KEYWORDS:
             issues.append({"severity": "critical", "code": "DDL_BLOCKED", "message": f"DDL statement {first_kw} is blocked on the query path.", "suggestion": "Use backup-verified migrations instead."})
@@ -262,6 +376,8 @@ class EmbeddedEdgeRuntime:
                 raise GuardrailViolationError("EMPTY_SQL", iss["message"], iss["suggestion"])
             if iss["code"] == "MULTI_STATEMENT":
                 raise GuardrailViolationError("MULTI_STATEMENT", iss["message"], iss["suggestion"])
+            if iss["code"] in ("SESSION_TAMPERING_BLOCKED", "STATEMENT_NOT_ALLOWED"):
+                raise GuardrailViolationError(iss["code"], iss["message"], iss["suggestion"])
             if iss["code"] == "DDL_BLOCKED" and self.block_ddl:
                 raise GuardrailViolationError("DDL_BLOCKED", iss["message"], iss["suggestion"])
             if iss["code"] == "UNFILTERED_WRITE" and self.block_unfiltered_writes:
@@ -270,34 +386,24 @@ class EmbeddedEdgeRuntime:
             raise GuardrailViolationError("READ_ONLY_VIOLATION", f"SQL {rep['kind']} blocked in read-only mode.", "Use dry_run_sql or grant write permission.")
         return str(rep["kind"])
 
-    def _normalize_params_for_sqlite(self, sql: str, params: list[Any]) -> tuple[str, list[Any]]:
-        # Convert PostgreSQL $1, $2 placeholders cleanly to SQLite ? placeholders when running on embedded SQLite.
-        if self.engine in ("sqlite", "mock") and re.search(r"\$\d+", sql):
-            ordered: list[Any] = []
-            def _repl(m: re.Match[str]) -> str:
-                idx = int(m.group(1)) - 1
-                ordered.append(params[idx] if 0 <= idx < len(params) else None)
-                return "?"
-            return re.sub(r"\$(\d+)", _repl, sql), ordered
-        return sql, list(params)
+    def _normalize_params(self, sql: str, params: list[Any]) -> tuple[str, list[Any]]:
+        """Convert PostgreSQL-style $1..$N placeholders to the active driver's paramstyle (no other SQL rewriting)."""
+        if not re.search(r"\$\d+", sql):
+            return sql, list(params)
+        use_sqlite = self._ext_conn is None
+        marker = "?" if use_sqlite or self.paramstyle == "qmark" else "%s"
+        ordered: list[Any] = []
 
-    def _apply_sqlite_rls(self, sql: str, tenant: str) -> str:
-        """Enforce tenant_id row scoping on embedded SQLite queries (mimicking Postgres RLS)."""
-        if not self.enforce_rls or not tenant or self.engine not in ("sqlite", "mock"):
-            return sql
-        safe_tenant = tenant.replace("'", "''")
-        upper = sql.upper()
-        if not upper.lstrip().startswith("SELECT"):
-            return sql
-        # Wrap query in a tenant-scoped CTE view for known multi-tenant tables when not already wrapped.
-        # SQLite supports WITH users AS (SELECT * FROM main.users WHERE tenant_id = '...')!
-        ctes = []
-        for tbl in ("users", "orders"):
-            if re.search(rf"(?i)\b{tbl}\b", sql):
-                ctes.append(f"{tbl} AS (SELECT * FROM main.{tbl} WHERE tenant_id = '{safe_tenant}')")
-        if ctes and not upper.lstrip().startswith("WITH "):
-            return "WITH " + ", ".join(ctes) + " " + sql
-        return sql
+        def _repl(m: re.Match[str]) -> str:
+            idx = int(m.group(1)) - 1
+            ordered.append(params[idx] if 0 <= idx < len(params) else None)
+            return marker
+
+        return re.sub(r"\$(\d+)", _repl, sql), ordered
+
+    def _ext_set_tenant(self, cur: Any, tenant: str) -> None:
+        marker = "?" if self.paramstyle == "qmark" else "%s"
+        cur.execute(f"SELECT set_config('app.current_tenant', {marker}, true)", (tenant,))
 
     def _redact_rows(self, rows: list[dict[str, Any]], *, role: str) -> tuple[list[dict[str, Any]], int]:
         redacted = 0
@@ -410,12 +516,17 @@ class EmbeddedEdgeRuntime:
                 "message": "Mutation requires human approval. Call approve_proposal(approval_id) to commit.",
             }
 
-        exec_sql = self._apply_sqlite_rls(sql, tenant)
-        exec_sql, bind_params = self._normalize_params_for_sqlite(exec_sql, params or [])
+        exec_sql, bind_params = self._normalize_params(sql, params or [])
         cap = max_rows or self.default_max_rows
 
         with self._lock:
-            cur = self._conn.cursor()
+            if self._ext_conn is not None:
+                return self._query_external(
+                    exec_sql, bind_params, kind=kind, tenant=tenant, role=eff_role, principal=principal,
+                    workflow_id=workflow_id, dry_run=dry_run, cap=cap, t0=t0,
+                )
+            conn = self._sqlite_conn_for(tenant)
+            cur = conn.cursor()
             if dry_run and kind != "read":
                 cur.execute("SAVEPOINT cse_dry_run")
                 try:
@@ -448,7 +559,7 @@ class EmbeddedEdgeRuntime:
             else:
                 rows = []
                 affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
-                self._conn.commit()
+                conn.commit()
 
         rows, redacted = self._redact_rows(rows, role=eff_role)
         dur = round((time.perf_counter() - t0) * 1000, 2)
@@ -467,9 +578,58 @@ class EmbeddedEdgeRuntime:
     def dry_run(self, sql: str, params: list[Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         return self.query(sql, params, dry_run=True, **kwargs)
 
-    def search_schema(self, query: str = "", limit: int = 8) -> dict[str, Any]:
+    def _query_external(
+        self, sql: str, params: list[Any], *, kind: str, tenant: str, role: str, principal: str,
+        workflow_id: str, dry_run: bool, cap: int, t0: float,
+    ) -> dict[str, Any]:
+        """Run one statement on a DB-API connection inside a transaction scoped by set_config(..., true)."""
+        conn = self._ext_conn
+        cur = conn.cursor()
+        try:
+            if self.enforce_rls:
+                if not tenant:
+                    raise GuardrailViolationError("TENANT_INVALID", "tenant_id is required when enforce_rls=True")
+                self._ext_set_tenant(cur, tenant)
+            cur.execute(sql, params)
+            rows: list[dict[str, Any]] = []
+            if cur.description:
+                cols = [d[0] for d in cur.description]
+                rows = [dict(zip(cols, r)) for r in cur.fetchmany(cap)]
+            affected = cur.rowcount if (not cur.description and cur.rowcount is not None and cur.rowcount >= 0) else 0
+            if dry_run or kind == "read":
+                conn.rollback()
+            else:
+                conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        rows, redacted = self._redact_rows(rows, role=role)
+        dur = round((time.perf_counter() - t0) * 1000, 2)
+        self._record_finops(tenant, principal, workflow_id, dur, len(rows))
+        return {
+            "rows": rows,
+            "row_count": len(rows),
+            "rows_affected": affected,
+            "dry_run": dry_run,
+            "rolled_back": dry_run or kind == "read",
+            "tenant_scope": tenant,
+            "redacted_fields": redacted,
+            "duration_ms": dur,
+        }
+
+    def search_schema(self, query: str = "", limit: int = 8, *, tenant_id: str | None = None) -> dict[str, Any]:
+        if self._ext_conn is not None:
+            return {"tables": [], "compact_ddl": "", "note": "search_schema is only implemented for embedded SQLite"}
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._sqlite_conn_for(tenant_id if tenant_id is not None else self.default_tenant).cursor()
             cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
             tables = [{"table": r[0], "ddl": r[1]} for r in cur.fetchall()]
         q = query.lower().strip()
@@ -937,9 +1097,9 @@ class EmbeddedEdgeRuntime:
         except Exception as exc:
             msg = str(exc)
             m = re.search(r"no such column:\s*([a-zA-Z0-9_]+)", msg)
-            if m and self._conn is not None:
+            if m and self._ext_conn is None:
                 bad_col = m.group(1)
-                known = self._list_all_sqlite_columns()
+                known = self._list_all_sqlite_columns(tenant_id if tenant_id is not None else self.default_tenant)
                 suggestions = difflib.get_close_matches(bad_col, known, n=3, cutoff=0.5)
                 raise ValueError(f"SQL column {bad_col!r} does not exist. Did you mean: {suggestions or known[:8]}?") from exc
             raise
@@ -953,10 +1113,10 @@ class EmbeddedEdgeRuntime:
             "summary": summary,
         }
 
-    def _list_all_sqlite_columns(self) -> list[str]:
+    def _list_all_sqlite_columns(self, tenant: str) -> list[str]:
         cols: set[str] = set()
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._sqlite_conn_for(tenant).cursor()
             cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
             for (tbl,) in cur.fetchall():
                 cur.execute(f"PRAGMA table_info({tbl})")
@@ -1064,10 +1224,13 @@ class EmbeddedEdgeRuntime:
         return out
 
     def rls_audit(self) -> dict[str, Any]:
-        """Audit embedded SQLite/SQL tables for tenant_id columns and RLS enforcement posture."""
+        """Report the actual tenant-isolation mechanism in use (and, for Postgres, live RLS catalog posture)."""
+        if self._ext_conn is not None:
+            return self._rls_audit_postgres()
         findings: list[dict[str, Any]] = []
+        isolated = self.isolation_mode == "database_per_tenant"
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._sqlite_conn_for(self.default_tenant).cursor()
             cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
             tables = [r[0] for r in cur.fetchall()]
             for tbl in tables:
@@ -1078,12 +1241,42 @@ class EmbeddedEdgeRuntime:
                     findings.append({
                         "table": tbl,
                         "tenant_column": tcol,
-                        "rls_enforced": self.enforce_rls,
-                        "severity": "ok" if self.enforce_rls else "critical",
-                        "remediation_ddl": "" if self.enforce_rls else f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY; ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY;",
+                        "rls_enforced": isolated,
+                        "mechanism": self.isolation_mode,
+                        "severity": "ok" if isolated else "critical",
+                        "message": "each tenant has a physically separate SQLite database" if isolated
+                        else "enforce_rls=False: all tenants share one database with no isolation",
                     })
         crit = sum(1 for f in findings if f["severity"] == "critical")
-        return {"dialect": self.engine, "tenant_tables": len(findings), "critical_findings": crit, "passed": crit == 0, "findings": findings}
+        return {"dialect": self.engine, "isolation_mode": self.isolation_mode, "tenant_tables": len(findings),
+                "critical_findings": crit, "passed": crit == 0, "findings": findings}
+
+    def _rls_audit_postgres(self) -> dict[str, Any]:
+        sql = (
+            "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity, "
+            "(SELECT COUNT(*) FROM pg_policies p WHERE p.schemaname = n.nspname AND p.tablename = c.relname) "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped "
+            "WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema')"
+        )
+        findings: list[dict[str, Any]] = []
+        with self._lock:
+            cur = self._ext_conn.cursor()
+            try:
+                cur.execute(sql)
+                rows = cur.fetchall()
+                cur.execute("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
+                bypass = bool(cur.fetchone()[0])
+            finally:
+                self._ext_conn.rollback()
+                cur.close()
+        for name, enabled, forced, policies in rows:
+            sev = "ok" if (enabled and forced and policies) else ("warn" if enabled and policies else "critical")
+            findings.append({"table": name, "rls_enabled": bool(enabled), "rls_forced": bool(forced),
+                             "policy_count": int(policies), "severity": sev})
+        crit = sum(1 for f in findings if f["severity"] == "critical") + (1 if bypass else 0)
+        return {"dialect": "postgres", "isolation_mode": self.isolation_mode, "role_bypasses_rls": bypass,
+                "tenant_tables": len(findings), "critical_findings": crit, "passed": crit == 0, "findings": findings}
 
 
 def _read_resp(f: Any) -> Any:

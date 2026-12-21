@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/sharedstate"
 	"github.com/google/uuid"
 	"google.golang.org/api/idtoken"
 )
@@ -140,6 +141,8 @@ type Claims struct {
 	RateLimitRPS     float64           `json:"rate_limit_rps,omitempty"`
 	Attributes       map[string]string `json:"attrs,omitempty"`
 	AllowedDatabases []string          `json:"allowed_databases,omitempty"`
+	JIT              bool              `json:"jit,omitempty"`          // JIT break-glass token (revocable via shared state)
+	JITMaxUses       int               `json:"jit_max_uses,omitempty"` // signed use limit enforced across replicas
 }
 
 type jwtHeader struct {
@@ -181,7 +184,7 @@ type Authenticator struct {
 	oidcVal  OIDCValidator
 	iapVal   *IAPVerifier
 	jwksVals []*JWKSVerifier
-	jit      *jitStore
+	shared   sharedstate.Store
 	nowFunc  func() time.Time
 }
 
@@ -205,7 +208,7 @@ func NewAuthenticator(cfg config.AuthConfig, oidcVal OIDCValidator) (*Authentica
 		oidcVal:  oidcVal,
 		iapVal:   iapVal,
 		jwksVals: jwksVals,
-		jit:      newJITStore(),
+		shared:   sharedstate.NewMemory(),
 		nowFunc:  time.Now,
 	}
 	for _, k := range cfg.SigningKeys {
@@ -521,10 +524,8 @@ func (a *Authenticator) verifyHMACJWT(parts []string, hdr jwtHeader) (Principal,
 		}
 	}
 
-	if a.jit != nil {
-		if err := a.jit.consume(claims.TokenID, a.nowFunc().UTC()); err != nil {
-			return Principal{}, err
-		}
+	if err := a.consumeJIT(claims, a.nowFunc().UTC()); err != nil {
+		return Principal{}, err
 	}
 
 	return Principal{

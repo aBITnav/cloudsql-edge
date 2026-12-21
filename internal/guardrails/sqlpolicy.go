@@ -141,6 +141,13 @@ func Validate(sql string, opts Options) (Analysis, *PolicyError) {
 		}
 	}
 
+	// Session-state & privileged-function tampering is ALWAYS blocked, independent of other options:
+	// agent SQL must never be able to overwrite the RLS tenant GUC (set_config / SET / RESET),
+	// switch roles, or reach the server filesystem / other databases.
+	if perr := checkSessionTampering(sql, analysis); perr != nil {
+		return analysis, perr
+	}
+
 	if opts.BlockDDL && analysis.Kind == KindDDL {
 		return analysis, &PolicyError{
 			Code:    "DDL_BLOCKED",
@@ -199,6 +206,50 @@ func (a Analysis) CanRouteToReplica() bool {
 		return true
 	}
 	return false
+}
+
+// sessionStatementKeywords change connection/session state (including the RLS tenant GUC or current role).
+var sessionStatementKeywords = map[string]bool{
+	"SET": true, "RESET": true, "DISCARD": true, "LOAD": true,
+}
+
+// privilegedFunctions can rewrite session GUCs (defeating RLS), read server files, or reach other databases.
+var privilegedFunctions = map[string]bool{
+	"SET_CONFIG":           true,
+	"PG_READ_FILE":         true,
+	"PG_READ_BINARY_FILE":  true,
+	"PG_LS_DIR":            true,
+	"PG_STAT_FILE":         true,
+	"LO_IMPORT":            true,
+	"LO_EXPORT":            true,
+	"DBLINK":               true,
+	"DBLINK_EXEC":          true,
+	"DBLINK_CONNECT":       true,
+	"PG_TERMINATE_BACKEND": true,
+	"PG_CANCEL_BACKEND":    true,
+	"PG_RELOAD_CONF":       true,
+	"PG_ROTATE_LOGFILE":    true,
+}
+
+func checkSessionTampering(sql string, analysis Analysis) *PolicyError {
+	if sessionStatementKeywords[analysis.FirstKeyword] {
+		return &PolicyError{
+			Code:    "SESSION_TAMPERING_BLOCKED",
+			Message: fmt.Sprintf("session-state statement %s is not permitted (it could override RLS tenant context or role)", analysis.FirstKeyword),
+			Hint:    "Tenant context is injected by the gateway from verified claims; use POST /v1/tx/begin with 'isolation' for transaction settings.",
+		}
+	}
+	tokens, _ := tokenizeKeywords(sql)
+	for _, tok := range tokens {
+		if privilegedFunctions[tok] {
+			return &PolicyError{
+				Code:    "SESSION_TAMPERING_BLOCKED",
+				Message: fmt.Sprintf("privileged function %s is not permitted through the gateway", strings.ToLower(tok)),
+				Hint:    "Remove calls that modify session settings, read server files, or open cross-database links.",
+			}
+		}
+	}
+	return nil
 }
 
 func isMutatingKeyword(tok string) bool {
@@ -303,21 +354,29 @@ func tokenizeKeywords(sql string) ([]string, int) {
 			continue
 		}
 
-		// Double-quoted identifier ("...") or backtick identifier (`...`)
+		// Double-quoted identifier ("...") or backtick identifier (`...`).
+		// The identifier text is emitted as a token so quoted function names (e.g. "set_config")
+		// cannot slip past keyword/function policy checks.
 		if ch == '"' || ch == '`' {
 			quote := ch
 			currentStmtHasTokens = true
 			i++
+			var ident strings.Builder
 			for i < n {
 				if sql[i] == quote {
 					if i+1 < n && sql[i+1] == quote {
+						ident.WriteByte(quote)
 						i += 2
 						continue
 					}
 					i++
 					break
 				}
+				ident.WriteByte(sql[i])
 				i++
+			}
+			if w := strings.ToUpper(ident.String()); w != "" {
+				tokens = append(tokens, w)
 			}
 			continue
 		}

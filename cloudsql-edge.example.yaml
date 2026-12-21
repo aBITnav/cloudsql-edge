@@ -138,10 +138,16 @@ auth:
     poll_interval: 5m
   jwks_providers: [] # Optional multi-cloud OIDC/JWKS (AWS Cognito, AWS ALB X-Amzn-Oidc-Data, Azure Entra ID, Okta)
   jit:
-    enabled: true # Zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit)
+    enabled: true # Zero-trust ephemeral break-glass & single-use tokens (POST /v1/tokens/jit; requires shared_state.backend=redis in production)
     default_ttl: 5m
     max_ttl: 1h
     require_ticket_id: true
+
+# Shared cluster state (required in production when auth.jit.enabled or guardrails.tripwire.enabled)
+shared_state:
+  backend: redis # memory (dev/single-replica only) | redis (Valkey/Memorystore/ElastiCache)
+  addr: "10.0.0.10:6379"
+  key_prefix: "cloudsql-edge:"
   #  - name: "azure-entra"
   #    issuer: "https://login.microsoftonline.com/<tenant-id>/v2.0"
   #    audience: "api://cloudsql-edge"
@@ -205,7 +211,7 @@ guardrails:
     scrub_patterns: true
     fence_mcp_output: true
     dlp:
-      enabled: false # Optional Google Cloud DLP REST v2 content:deidentify for HIPAA/PCI infoTypes
+      enabled: false # Optional Google Cloud DLP REST v2 content:deidentify for configurable sensitive infoTypes
       project: "my-gcp-project"
       info_types: ["PERSON_NAME", "US_SOCIAL_SECURITY_NUMBER", "CREDIT_CARD_NUMBER", "MEDICAL_RECORD_NUMBER"]
     columns:
