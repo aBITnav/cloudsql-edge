@@ -52,15 +52,21 @@ func (r *Redactor) SetDeidentifier(d TextDeidentifier) {
 func NewRedactor(cfg config.PIIConfig) *Redactor {
 	rules := make(map[string][]compiledColRule, len(cfg.Columns))
 	for _, c := range cfg.Columns {
-		name := strings.ToLower(strings.TrimSpace(c.Column))
-		if idx := strings.LastIndex(name, "."); idx >= 0 {
-			name = name[idx+1:]
-		}
-		rules[name] = append(rules[name], compiledColRule{
-			colName: name,
+		raw := strings.ToLower(strings.TrimSpace(c.Column))
+		rule := compiledColRule{
+			colName: raw,
 			action:  strings.ToLower(strings.TrimSpace(c.Action)),
 			when:    strings.TrimSpace(c.When),
-		})
+		}
+		rules[raw] = append(rules[raw], rule)
+		if idx := strings.LastIndex(raw, "."); idx >= 0 {
+			bare := raw[idx+1:]
+			rules[bare] = append(rules[bare], compiledColRule{
+				colName: bare,
+				action:  rule.action,
+				when:    rule.when,
+			})
+		}
 	}
 	salt := []byte(cfg.HashSalt)
 	if len(salt) == 0 {
@@ -96,8 +102,14 @@ func (r *Redactor) RedactResultWithContext(res *db.QueryResult, isMCP bool, abac
 
 	redactedCount := 0
 	colActions := make([]string, len(res.Columns))
+	colHintNames := make([]string, len(res.Columns))
 	for i, c := range res.Columns {
-		colActions[i] = r.resolveColAction(strings.ToLower(c.Name), abacCtx)
+		colActions[i] = r.resolveColActionForColumn(c, abacCtx)
+		if c.SourceColumn != "" {
+			colHintNames[i] = c.SourceColumn
+		} else {
+			colHintNames[i] = c.Name
+		}
 	}
 
 	for _, row := range res.Rows {
@@ -106,7 +118,7 @@ func (r *Redactor) RedactResultWithContext(res *db.QueryResult, isMCP bool, abac
 			if !exists || v == nil {
 				continue
 			}
-			newVal, changed := r.redactValue(c.Name, colActions[i], v)
+			newVal, changed := r.redactValue(colHintNames[i], colActions[i], v)
 			if changed {
 				row[c.Name] = newVal
 				redactedCount++
@@ -120,7 +132,7 @@ func (r *Redactor) RedactResultWithContext(res *db.QueryResult, isMCP bool, abac
 			if row[i] == nil {
 				continue
 			}
-			newVal, changed := r.redactValue(res.Columns[i].Name, colActions[i], row[i])
+			newVal, changed := r.redactValue(colHintNames[i], colActions[i], row[i])
 			if changed {
 				row[i] = newVal
 				redactedCount++
@@ -129,6 +141,28 @@ func (r *Redactor) RedactResultWithContext(res *db.QueryResult, isMCP bool, abac
 	}
 
 	return redactedCount
+}
+
+// resolveColActionForColumn checks qualified source table.column, bare source column (from Postgres
+// wire-protocol TableOID/TableAttributeNumber), and the result alias name so `SELECT ssn AS x`
+// cannot bypass column-level PII masking or denial.
+func (r *Redactor) resolveColActionForColumn(c db.Column, abacCtx ABACContext) string {
+	var keys []string
+	if c.SourceTable != "" && c.SourceColumn != "" {
+		keys = append(keys, strings.ToLower(c.SourceTable+"."+c.SourceColumn))
+	}
+	if c.SourceColumn != "" {
+		keys = append(keys, strings.ToLower(c.SourceColumn))
+	}
+	if c.Name != "" {
+		keys = append(keys, strings.ToLower(c.Name))
+	}
+	for _, k := range keys {
+		if action := r.resolveColAction(k, abacCtx); action != "" {
+			return action
+		}
+	}
+	return ""
 }
 
 func (r *Redactor) resolveColAction(lowerCol string, abacCtx ABACContext) string {

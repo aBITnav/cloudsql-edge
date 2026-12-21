@@ -9,20 +9,35 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/cloudsqlconn"
 	"github.com/aBITnav/cloudsql-edge/internal/config"
 	"github.com/aBITnav/cloudsql-edge/internal/multicloud"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type pgColMetaKey struct {
+	tableOID uint32
+	attNum   uint16
+}
+
+type pgColMeta struct {
+	table  string
+	column string
+}
 
 type postgresEngine struct {
 	cfg     config.DatabaseConfig
 	primary *pgxpool.Pool
 	replica *pgxpool.Pool
 	dialer  *cloudsqlconn.Dialer
+
+	colMetaMu    sync.RWMutex
+	colMetaCache map[pgColMetaKey]pgColMeta
 }
 
 func openPostgres(ctx context.Context, cfg config.DatabaseConfig) (Engine, error) {
@@ -57,10 +72,11 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig) (Engine, error
 	}
 
 	return &postgresEngine{
-		cfg:     cfg,
-		primary: primary,
-		replica: replica,
-		dialer:  dialer,
+		cfg:          cfg,
+		primary:      primary,
+		replica:      replica,
+		dialer:       dialer,
+		colMetaCache: make(map[pgColMetaKey]pgColMeta),
 	}, nil
 }
 
@@ -215,7 +231,7 @@ func (e *postgresEngine) Query(ctx context.Context, sql string, params []any, op
 		if err := applyPGSessionVars(ctx, tx, opts.SessionVars); err != nil {
 			return nil, err
 		}
-		res, err := execPGQuery(ctx, tx, sql, params, opts, target)
+		res, err := execPGQuery(ctx, tx, e, sql, params, opts, target)
 		if err != nil {
 			return nil, err
 		}
@@ -225,7 +241,7 @@ func (e *postgresEngine) Query(ctx context.Context, sql string, params []any, op
 		return res, nil
 	}
 
-	return execPGQuery(ctx, pool, sql, params, opts, target)
+	return execPGQuery(ctx, pool, e, sql, params, opts, target)
 }
 
 // DryRun executes a statement inside a real transaction, captures affected/returning rows, and unconditionally rolls back.
@@ -239,7 +255,7 @@ func (e *postgresEngine) DryRun(ctx context.Context, sql string, params []any, o
 	if err := applyPGSessionVars(ctx, tx, opts.SessionVars); err != nil {
 		return nil, err
 	}
-	res, err := execPGQuery(ctx, tx, sql, params, opts, TargetPrimary)
+	res, err := execPGQuery(ctx, tx, e, sql, params, opts, TargetPrimary)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +286,75 @@ type pgQuerier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-func execPGQuery(ctx context.Context, q pgQuerier, sql string, params []any, opts QueryOptions, target QueryTarget) (*QueryResult, error) {
+func (e *postgresEngine) resolveSourceCols(ctx context.Context, fields []pgconn.FieldDescription, cols []Column) {
+	if e == nil || e.primary == nil || len(fields) == 0 {
+		return
+	}
+	var missingOIDs []uint32
+	seenMissing := make(map[uint32]struct{})
+	e.colMetaMu.RLock()
+	for i, fd := range fields {
+		if fd.TableOID == 0 || fd.TableAttributeNumber == 0 {
+			continue
+		}
+		if meta, ok := e.colMetaCache[pgColMetaKey{tableOID: fd.TableOID, attNum: fd.TableAttributeNumber}]; ok {
+			cols[i].SourceTable = meta.table
+			cols[i].SourceColumn = meta.column
+		} else if _, queued := seenMissing[fd.TableOID]; !queued {
+			seenMissing[fd.TableOID] = struct{}{}
+			missingOIDs = append(missingOIDs, fd.TableOID)
+		}
+	}
+	e.colMetaMu.RUnlock()
+
+	if len(missingOIDs) == 0 {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	const q = `
+SELECT c.oid, c.relname, a.attnum, a.attname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+WHERE c.oid = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped`
+	rows, err := e.primary.Query(lookupCtx, q, missingOIDs)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	fetched := make(map[pgColMetaKey]pgColMeta)
+	for rows.Next() {
+		var oid uint32
+		var relname, attname string
+		var attnum int16
+		if err := rows.Scan(&oid, &relname, &attnum, &attname); err == nil && attnum > 0 {
+			fetched[pgColMetaKey{tableOID: oid, attNum: uint16(attnum)}] = pgColMeta{
+				table:  relname,
+				column: attname,
+			}
+		}
+	}
+	if len(fetched) == 0 {
+		return
+	}
+	e.colMetaMu.Lock()
+	for k, v := range fetched {
+		e.colMetaCache[k] = v
+	}
+	for i, fd := range fields {
+		if fd.TableOID == 0 || fd.TableAttributeNumber == 0 || cols[i].SourceColumn != "" {
+			continue
+		}
+		if meta, ok := e.colMetaCache[pgColMetaKey{tableOID: fd.TableOID, attNum: fd.TableAttributeNumber}]; ok {
+			cols[i].SourceTable = meta.table
+			cols[i].SourceColumn = meta.column
+		}
+	}
+	e.colMetaMu.Unlock()
+}
+
+func execPGQuery(ctx context.Context, q pgQuerier, eng *postgresEngine, sql string, params []any, opts QueryOptions, target QueryTarget) (*QueryResult, error) {
 	start := time.Now()
 	rows, err := q.Query(ctx, sql, params...)
 	if err != nil {
@@ -287,6 +371,7 @@ func execPGQuery(ctx context.Context, q pgQuerier, sql string, params []any, opt
 			DatabaseType: pgOIDName(fd.DataTypeOID),
 		}
 	}
+	eng.resolveSourceCols(ctx, fields, cols)
 
 	maxRows := opts.MaxRows
 	if maxRows <= 0 {
@@ -380,16 +465,17 @@ func (e *postgresEngine) BeginTx(ctx context.Context, opts TxOptions) (Tx, error
 		_ = tx.Rollback(context.Background())
 		return nil, err
 	}
-	return &postgresTx{tx: tx, target: target}, nil
+	return &postgresTx{tx: tx, eng: e, target: target}, nil
 }
 
 type postgresTx struct {
 	tx     pgx.Tx
+	eng    *postgresEngine
 	target QueryTarget
 }
 
 func (t *postgresTx) Query(ctx context.Context, sql string, params []any, opts QueryOptions) (*QueryResult, error) {
-	return execPGQuery(ctx, t.tx, sql, params, opts, t.target)
+	return execPGQuery(ctx, t.tx, t.eng, sql, params, opts, t.target)
 }
 
 func (t *postgresTx) Commit(ctx context.Context) error   { return t.tx.Commit(ctx) }

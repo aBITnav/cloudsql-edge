@@ -1,10 +1,15 @@
 package guardrails
 
 import (
+	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/aBITnav/cloudsql-edge/internal/config"
+	"github.com/aBITnav/cloudsql-edge/internal/sharedstate"
+	"github.com/aBITnav/cloudsql-edge/internal/sharedstate/resptest"
 )
 
 func TestTripwireQuarantineDowngradeAndUnblock(t *testing.T) {
@@ -49,5 +54,45 @@ func TestTripwireQuarantineDowngradeAndUnblock(t *testing.T) {
 	blocked, ro, _ := twRO.Check("scraper-agent")
 	if blocked || !ro {
 		t.Fatalf("expected downgrade_readonly without full block, got blocked=%v ro=%v", blocked, ro)
+	}
+}
+
+func TestTripwireQuarantineAcrossReplicasAndFailClosed(t *testing.T) {
+	fake := resptest.New()
+	newReplica := func() *Tripwire {
+		tw := NewTripwire(config.TripwireConfig{
+			Enabled:             true,
+			Window:              time.Minute,
+			MaxGuardrailDenials: 3,
+			QuarantineTTL:       10 * time.Minute,
+			Action:              "quarantine",
+		})
+		tw.SetSharedStore(sharedstate.NewRedis(config.SharedStateConfig{Backend: "redis", Addr: "fake:6379"}, fake.Dial))
+		return tw
+	}
+	r1, r2 := newReplica(), newReplica()
+
+	// Spread 3 denials across two replicas: must still trip!
+	r1.RecordDenial("agent-x", "acme", "DENY1")
+	r2.RecordDenial("agent-x", "acme", "DENY2")
+	if alert := r1.RecordDenial("agent-x", "acme", "DENY3"); alert == nil {
+		t.Fatal("expected tripwire alert on 3rd cross-replica denial")
+	}
+	if blocked, _, _ := r2.Check("agent-x"); !blocked {
+		t.Fatal("replica 2 must observe quarantine triggered on replica 1")
+	}
+	if !r2.Unblock("agent-x") {
+		t.Fatal("replica 2 should be able to unblock")
+	}
+	if blocked, _, _ := r1.Check("agent-x"); blocked {
+		t.Fatal("replica 1 must observe unblock performed on replica 2")
+	}
+
+	// Fail closed when shared store is unreachable.
+	rDown := NewTripwire(config.TripwireConfig{Enabled: true})
+	rDown.SetSharedStore(sharedstate.NewRedis(config.SharedStateConfig{Backend: "redis", Addr: "down:6379"},
+		func(context.Context) (net.Conn, error) { return nil, errors.New("dial refused") }))
+	if blocked, _, _ := rDown.Check("agent-x"); !blocked {
+		t.Fatal("tripwire must fail closed when shared store is unreachable")
 	}
 }

@@ -7,7 +7,7 @@ LDFLAGS := -s -w \
 	-X github.com/aBITnav/cloudsql-edge/internal/version.Commit=$(COMMIT) \
 	-X github.com/aBITnav/cloudsql-edge/internal/version.BuildDate=$(DATE)
 
-.PHONY: build test test-race vet dev token validate-config docker clean
+.PHONY: build test test-race test-integration vet dev token validate-config docker clean
 
 build:
 	@mkdir -p bin
@@ -18,6 +18,12 @@ test:
 
 test-race:
 	go test -race -count=1 -coverprofile=coverage.out ./...
+
+test-integration:
+	docker compose up -d postgres redis
+	CLOUDSQL_TEST_DSN="postgres://edge_app:edgeapppassword@127.0.0.1:5432/appdb?sslmode=disable" \
+	CLOUDSQL_TEST_REDIS="127.0.0.1:6379" \
+	go test -tags integration -race -v -count=1 ./internal/integration/...
 
 vet:
 	go vet ./...

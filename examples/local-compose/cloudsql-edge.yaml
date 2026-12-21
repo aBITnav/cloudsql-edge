@@ -23,6 +23,34 @@ auth:
   signing_keys:
     - key_id: "k1"
       secret: "${CLOUDSQL_EDGE_SIGNING_SECRET}"
+  jit:
+    enabled: true
+    default_ttl: 5m
+    max_ttl: 30m
+    require_ticket_id: true
+
+shared_state:
+  backend: redis
+  addr: "redis:6379"
+  key_prefix: "cloudsql-edge:"
+
+guardrails:
+  pii:
+    enabled: true
+    apply_to_http: true
+    apply_to_mcp: true
+    scrub_patterns: true
+    columns:
+      - column: "users.ssn"
+        action: "deny"
+      - column: "email"
+        action: "mask"
+  tripwire:
+    enabled: true
+    window: 60s
+    max_guardrail_denials: 3
+    quarantine_ttl: 15m
+    action: "quarantine"
 
 cache:
   enabled: true

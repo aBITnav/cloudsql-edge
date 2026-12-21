@@ -40,11 +40,15 @@ type QueryOptions struct {
 }
 
 // Column describes a result column with wire-level type metadata for ORM adapters.
+// SourceTable and SourceColumn are populated from PostgreSQL wire metadata (TableOID + TableAttributeNumber)
+// so PII redaction cannot be bypassed by aliasing a column (e.g. SELECT ssn AS x).
 type Column struct {
 	Name         string `json:"name"`
 	DatabaseType string `json:"database_type,omitempty"`
 	OID          uint32 `json:"oid,omitempty"`
 	Nullable     *bool  `json:"nullable,omitempty"`
+	SourceTable  string `json:"-"`
+	SourceColumn string `json:"-"`
 }
 
 // QueryResult is the canonical wire representation of a SQL execution result.
